@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Only for the v1.0 desktop updater. Keep this out of ordinary SavePop builds. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>LuoDian.App</AssemblyName>
+    <RootNamespace>SavePop.Migration</RootNamespace>
+    <Product>SavePop</Product>
+    <AssemblyTitle>SavePop 1.0 compatibility launcher</AssemblyTitle>
+    <Version>1.0.1</Version>
+    <AssemblyVersion>1.0.1.0</AssemblyVersion>
+    <FileVersion>1.0.1.0</FileVersion>
+    <ApplicationIcon>../../src/SavePop.App/Assets/SavePop.ico</ApplicationIcon>
+    <AppHostDotNetSearch>AppRelative;EnvironmentVariable;Global</AppHostDotNetSearch>
+    <AppHostRelativeDotNet>../dotnet</AppHostRelativeDotNet>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <PortableArchive Condition="'$(PortableArchive)' == ''">$(MSBuildThisFileDirectory)../../.local/release/SavePop-Desktop/v1.0.1/SavePop-portable-windows-x64.zip</PortableArchive>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs;Payload.cs;Profile.cs;EdgeBridge.cs" />
+    <EmbeddedResource Include="$(PortableArchive)" LogicalName="SavePop-portable-windows-x64.zip" />
+  </ItemGroup>
+</Project>

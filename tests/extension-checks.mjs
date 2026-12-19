@@ -10,6 +10,8 @@ const [targets, background, popup] = await Promise.all(["media-target.js", "back
 const floating = await load("floating.js");
 const context = { URL };
 vm.runInNewContext(targets, context);
+vm.runInNewContext(await load("post-page.js"), context);
+const { SavePopPost } = context;
 const { webUrl, videoPage, downloadAddress } = context.SavePopMedia;
 const yt = "https://www.youtube.com/watch?v=abcdefghijk";
 const bili = "https://www.bilibili.com/video/BV1234567890";
@@ -31,7 +33,14 @@ test("Bilibili detail and embedded pages preserve the video part", () => {
 
 // Detail pages can expose a poster and controls before creating a <video>.
 // Keep these tests independent of the browser profile and native host.
-function detailFixture(url, selector) {
+class TestVideo {
+  tagName = "VIDEO";
+  isConnected = true;
+  currentSrc = "blob:video";
+  closest() { return null; }
+}
+
+function detailFixture(url, selector, videos = [], pinElements = []) {
   const listeners = {};
   let panel;
   const frames = [];
@@ -52,27 +61,34 @@ function detailFixture(url, selector) {
     title: "Test", addEventListener: listen,
     documentElement: { ...node(), clientWidth: 800, clientHeight: 600, append: child => { panel = child; } },
     createElement: node,
-    getElementsByTagName: () => [],
+    getElementsByTagName: () => videos,
+    querySelector: name => name.includes("pin-visual-wrapper") && pinElements.length
+      ? { querySelectorAll: () => pinElements } : null,
     elementFromPoint: (x, y) => x >= 40 && x < 680 && y >= 60 && y < 420 ? poster : outside
   };
   const window = {};
   const runtime = {
-    getURL: name => name, onMessage: { addListener() {} },
+    id: "test", getURL: name => name, onMessage: { addListener(fn) { listeners.inspect = fn; } },
     sendMessage: async message => { downloads.push(message); return { ok: true }; }
   };
   vm.runInNewContext(floating, {
-    chrome: { runtime }, location: new URL(url), SavePopMedia: context.SavePopMedia,
+    chrome: { runtime }, location: new URL(url), SavePopMedia: context.SavePopMedia, SavePopPost,
     top: window, self: window, document, addEventListener: listen,
     requestAnimationFrame: fn => frames.push(fn),
     getComputedStyle: () => ({ visibility: "visible", opacity: "1" }),
-    HTMLVideoElement: class {}, ResizeObserver: class { observe() {} unobserve() {} },
+    HTMLVideoElement: TestVideo, ResizeObserver: class { observe() {} unobserve() {} },
     MutationObserver: class { observe() {} }, clearTimeout() {}, setTimeout() {}
   });
   function flush() { while (frames.length) frames.shift()(); }
   listeners.load();
   flush();
   return {
-    downloads, listeners, flush,
+    downloads, listeners, flush, player, document,
+    inspect() {
+      let result;
+      listeners.inspect({ action: "inspect" }, { id: runtime.id }, value => { result = value; });
+      return result;
+    },
     visible: () => panel.style.visibility === "visible",
     move(x, y) {
       listeners.pointermove({ isTrusted: true, pointerType: "mouse", clientX: x, clientY: y });
@@ -107,6 +123,122 @@ for (const [name, url, selector] of [
   });
 }
 
+const article = "https://www.zhihu.com/tardis/zm/art/659354500";
+const second = "1692683371455717376";
+const fourth = "1692681324257824768";
+const lens = id => "https://www.zhihu.com/video/" + id;
+function cardFixture(id, source) {
+  const selector = context.SavePopMedia.zhihuCard;
+  const view = detailFixture(article, selector);
+  const video = source && Object.assign(new TestVideo(), { currentSrc: source });
+  const card = view.player;
+  card.closest = name => name === selector ? card : null;
+  card.dataset.id = id;
+  card.getAttribute = key => key === "data-lens-id" ? card.dataset.id : key === "data-name" ? "演示" : null;
+  card.querySelector = name => name === "video" ? video : null;
+  card.querySelectorAll = () => [];
+  return view;
+}
+
+test("Zhihu cards target their own lens before playback and ignore blob and lower-quality MP4 previews", async () => {
+  for (const [id, src] of [[second, null], [fourth, "blob:player"], [fourth, mp4]]) {
+    const view = cardFixture(id, src);
+    view.move(20, 20);
+    assert.equal(view.visible(), false);
+    view.move(230, 105);
+    assert.equal(view.visible(), true);
+    assert.equal(view.inspect().url, lens(id));
+    await view.listeners.click({ isTrusted: true, preventDefault() {}, stopPropagation() {} });
+    assert.deepEqual(view.downloads.map(m => m.url), [lens(id)]);
+    assert.equal(view.downloads[0].title, "演示");
+  }
+  assert.equal(downloadAddress(lens(second) + "?tracking=1", mp4), lens(second));
+  assert.equal(downloadAddress("https://www.zhihu.com/pin/2088240063423460530", mp4),
+    "https://www.zhihu.com/pin/2088240063423460530");
+  assert.equal(downloadAddress(page, mp4, cardFixture(second).player), mp4);
+});
+
+test("Zhihu cards respond to entry without pointermove and reject touch and synthetic events", () => {
+  for (const kind of ["pointerover", "mousemove"]) {
+    const view = cardFixture(second);
+    const event = { isTrusted: true, clientX: 140, clientY: 120 };
+    view.listeners[kind]({ ...event, isTrusted: false });
+    view.listeners[kind]({ ...event, sourceCapabilities: { firesTouchEvents: true } });
+    view.listeners[kind]({ ...event, pointerType: "touch" });
+    view.flush();
+    assert.equal(view.visible(), false);
+    view.listeners[kind](event);
+    view.flush();
+    assert.equal(view.visible(), true);
+    view.listeners.blur();
+    assert.equal(view.visible(), false);
+  }
+});
+
+test("on one Zhihu page, scrolling from card two to four clears feedback and retargets the same button", async () => {
+  const view = cardFixture(second);
+  const next = cardFixture(fourth, mp4).player;
+  const click = () => view.listeners.click({ isTrusted: true, preventDefault() {}, stopPropagation() {} });
+  view.move(200, 120);
+  await click();
+  view.flush();
+  view.document.elementFromPoint = () => next;
+  view.listeners.scroll();
+  view.flush();
+  assert.equal(view.visible(), true);
+  await click();
+  assert.deepEqual(view.downloads.map(m => m.url), [lens(second), lens(fourth)]);
+});
+
+test("Zhihu never guesses clip one, follows an unrelated redirect or submits a recycled card", async () => {
+  for (const url of [article, "https://zhuanlan.zhihu.com/p/659354500", "https://www.zhihu.com/question/12/answer/34"]) {
+    assert.equal(downloadAddress(url, "blob:player"), null);
+    assert.equal(downloadAddress(url, mp4), null);
+  }
+  const view = cardFixture(second);
+  view.move(230, 105);
+  const card = view.player;
+  card.dataset.id = fourth;
+  await view.listeners.click({ isTrusted: true, preventDefault() {}, stopPropagation() {} });
+  assert.equal(view.downloads.length, 0);
+  card.href = "https://link.zhihu.com/?target=" + encodeURIComponent(lens(second));
+  assert.equal(downloadAddress(article, mp4, card), null);
+  card.dataset.id = "";
+  assert.equal(downloadAddress(article, mp4, card), lens(second));
+  card.href = "https://example.invalid/video/" + second;
+  assert.equal(downloadAddress(article, mp4, card), null);
+  card.querySelectorAll = () => [{href: lens(second)}, {href: lens(fourth)}];
+  assert.equal(downloadAddress(article, mp4, card), null);
+  card.dataset.id = "1e16";
+  assert.equal(downloadAddress(article, mp4, card), null);
+  card.getAttribute = name => name === "data-video-playable" ? "false" : second;
+  assert.equal(downloadAddress(article, mp4, card), null);
+});
+
+test("a Pinterest photo post never offers a recommended video as the current MP4", async () => {
+  const url = "https://jp.pinterest.com/pin/858146904010573850/";
+  const other = new TestVideo();
+  const page = detailFixture(url, null, [other], [{ tagName: "IMG" }]);
+  const view = await popupFixture(async () => page.inspect(), { ok: true }, [], url);
+  assert.equal(view.download.hidden, true);
+  assert.equal(view.choose.hidden, false);
+  assert.equal(view.audio.hidden, true);
+  assert.equal(view.native.length, 0);
+  other.closest = selector => selector === "a[href]" ? { href: "https://www.pinterest.com/pin/123/" } : null;
+  assert.equal(detailFixture(url, null, [other]).inspect(), null);
+  other.closest = selector => selector.includes("more-like-this") ? {} : null;
+  assert.equal(detailFixture(url, null, [other], [other]).inspect(), null);
+});
+
+test("a genuine Pinterest player and ordinary video pages retain MP4 discovery", () => {
+  const url = "https://jp.pinterest.com/pin/123/";
+  const own = new TestVideo();
+  const other = new TestVideo();
+  other.currentSrc = mp4;
+  assert.equal(detailFixture(url, null, [other, own], [own]).inspect().url, url);
+  assert.equal(detailFixture(page, null, [other]).inspect().url, mp4);
+});
+
 test("direct and generic media keep query parameters and drop fragments", () => {
   assert.equal(downloadAddress(page, mp4 + "#preview"), mp4);
   assert.equal(downloadAddress(page, "blob:https://example.invalid/video"), page);
@@ -137,28 +269,201 @@ test("background accepts only its extension and keeps URL titles out of history"
   assert.equal(calls[0].request.title, undefined);
 });
 
-async function popupFixture(media, reply = { ok: true }) {
+test("audio requires an explicit valid action, and discovery discloses only the origin", async () => {
+  const calls = [];
+  let receive;
+  const runtime = {
+    id: "test", onMessage: { addListener: fn => { receive = fn; } },
+    sendNativeMessage: async (_, request) => {
+      calls.push(request);
+      return { ok: true, audioFormats: ["mp3", "unknown", "original"], tikTokSound: true };
+    }
+  };
+  vm.runInNewContext(background, { chrome: { runtime }, SavePopMedia: context.SavePopMedia, importScripts() {} });
+  const send = message => new Promise(resolve => receive(message, { id: "test" }, resolve));
+  const ping = await send({ action: "ping", url: mp4 });
+  assert.equal(calls[0].url, "https://example.invalid");
+  assert.deepEqual([...ping.audioFormats], ["mp3", "original"]);
+  assert.equal(ping.tikTokSound, true);
+  for (const request of [
+    { action: "download", url: mp4, format: "mp3" }, { action: "audio", url: mp4 },
+    { action: "audio", url: mp4, format: "--exec" }, { action: "audio", url: "file:///a.mp4", format: "mp3" }
+  ]) assert.equal((await send(request)).ok, false);
+  assert.equal(calls.length, 1);
+  for (const format of ["mp3", "m4a", "original"]) {
+    assert.equal((await send({ action: "audio", format, url: mp4 })).ok, true);
+    assert.equal(calls.at(-1).action, "audio");
+    assert.equal(calls.at(-1).format, format);
+  }
+});
+
+async function popupFixture(media, reply = { ok: true }, audioFormats, url = yt, tikTokSound = false, biliVideoOnly = false) {
   const downloads = [];
+  const native = [];
+  const button = () => ({ disabled: true, addEventListener(type, fn) { this[type] = fn; }, setAttribute() {}, removeAttribute() {} });
+  const choices = ["mp3", "m4a", "original"].map(format => ({ ...button(), dataset: { format }, textContent: format }));
   const elements = {
     media: {}, connection: { dataset: {} },
-    download: { disabled: true, addEventListener(type, fn) { this[type] = fn; }, setAttribute() {}, removeAttribute() {} }
+    download: button(), videoOnly: button(), choose: button(), sound: button(), audio: { hidden: true, querySelectorAll: () => choices }
   };
-  const tab = { id: 10, url: yt, title: "Video" };
+  const tab = { id: 10, url, title: "Video" };
   vm.runInNewContext(popup, {
+    SavePopPost, TextEncoder,
     document: { getElementById: id => elements[id] },
     SavePopMedia: context.SavePopMedia,
     chrome: {
       tabs: { query: async () => [tab], get: async () => tab, sendMessage: media },
-      runtime: { sendMessage: async request => {
-        if (request.action === "ping") return { ok: true };
-        downloads.push(request);
-        return reply;
-      } }
+      runtime: {
+        async sendMessage(request) {
+          if (request.action === "ping") return { ok: true, audioFormats, tikTokSound, biliVideoOnly };
+          downloads.push(request);
+          return reply;
+        },
+        async sendNativeMessage(host, request) {
+          native.push({ host, request });
+          if (reply instanceof Error) throw reply;
+          return reply;
+        }
+      }
     }
   });
   await setImmediate();
-  return { ...elements, downloads };
+  return { ...elements, downloads, choices, native, tab };
 }
+
+test("TikTok independent sound uses a clean post URL even without a player", async () => {
+  const url = "https://www.tiktok.com/@artist/video/12345";
+  const view = await popupFixture(async () => null, { ok: true }, ["original"], url + "?from=share", true);
+  assert.equal(view.audio.hidden, false);
+  assert.equal(view.sound.hidden, false);
+  assert.equal(view.download.hidden, true);
+  await view.sound.click({ isTrusted: false });
+  assert.equal(view.native.length, 0);
+  await Promise.all([view.sound.click({ isTrusted: true }), view.sound.click({ isTrusted: true })]);
+  assert.equal(view.native.length, 1);
+  assert.deepEqual({ ...view.native[0].request }, { action: "tiktok-sound", url });
+  assert.equal(view.sound.disabled, true);
+  assert.equal(view.downloads.length, 0);
+});
+
+test("Edge submits only matching independent TikTok sound data, never the video or unrelated page data", async () => {
+  const url = "https://www.tiktok.com/@artist/video/12345";
+  const post = SavePopPost.parse(url);
+  const music = { id: "67890", playUrl: "https://v16m.tiktokcdn.com/song", title: "Jazz", authorName: "Artist",
+    duration: 60, extra: "irrelevant" };
+  const item = { id: "12345", video: { duration: 5, playAddr: "https://v16m.tiktokcdn.com/video" }, music };
+  function read(itemStruct) {
+    const textContent = JSON.stringify({ __DEFAULT_SCOPE__: {
+      "webapp.video-detail": { statusCode: 0, itemInfo: { itemStruct } }
+    } });
+    return SavePopPost.soundHint(post, { getElementById: id =>
+      id === "__UNIVERSAL_DATA_FOR_REHYDRATION__" ? { tagName: "SCRIPT", textContent } : null });
+  }
+  assert.equal(read({ ...item, id: "98765" }), null);
+  assert.equal(read({ ...item, music: undefined }), null);
+  assert.equal(read({ ...item, music: { ...music, playUrl: "https://v16m.tiktokcdn.com.invalid/bad" } }), null);
+  const view = await popupFixture(async (_, message) => message.action === "inspect-sound" ? read(item) : null,
+    { ok: true }, ["original"], url, true);
+  await view.sound.click({ isTrusted: true });
+  assert.deepEqual({ ...view.native[0].request.sound }, { postId: post.id, musicId: music.id,
+    playUrl: music.playUrl, title: music.title, author: music.authorName, duration: 60 });
+  assert.match(view.connection.textContent, /60 秒/);
+  const changed = await popupFixture(async (_, message) => {
+    if (message.action !== "inspect-sound") return null;
+    changed.tab.url = url + "6";
+    return read(item);
+  }, { ok: true }, ["original"], url, true);
+  await changed.sound.click({ isTrusted: true });
+  assert.equal(changed.native.length, 0);
+});
+
+test("sound is never offered for old hosts or non-post assets and refuses a changed tab", async () => {
+  const url = "https://www.tiktok.com/@artist/video/12345";
+  const old = await popupFixture(async () => ({ url }), { ok: true }, ["original"], url);
+  assert.equal(old.sound.hidden, true);
+  const cdn = await popupFixture(async () => null, { ok: true }, ["original"], "https://v16m.tiktokcdn.com/test.mp4", true);
+  assert.equal(cdn.sound.hidden, true);
+  const view = await popupFixture(async () => ({ url }), { ok: true }, ["original"], url, true);
+  await view.download.click({ isTrusted: true });
+  assert.equal(view.downloads[0].action, "download");
+  assert.equal(view.downloads[0].format, undefined);
+  view.tab.url = url + "6";
+  await view.sound.click({ isTrusted: true });
+  assert.equal(view.native.length, 0);
+  assert.equal(view.connection.dataset.state, "error");
+});
+
+test("Bilibili video-only is explicit, independent of audio plugins and preserves the selected part", async () => {
+  const url = bili + "?p=2&tracking=test";
+  const view = await popupFixture(async () => ({ url, title: "Part 2" }), { ok: true }, [], url, false, true);
+  assert.equal(view.videoOnly.hidden, false);
+  assert.equal(view.audio.hidden, true);
+  await view.videoOnly.click({ isTrusted: false });
+  assert.equal(view.downloads.length, 0);
+  await Promise.all([view.videoOnly.click({ isTrusted: true }), view.videoOnly.click({ isTrusted: true })]);
+  assert.equal(view.downloads.length, 1);
+  assert.deepEqual({ ...view.downloads[0] }, { action: "download", format: "video-only", url: bili + "?p=2", title: "Part 2" });
+  await view.download.click({ isTrusted: true });
+  assert.deepEqual({ ...view.downloads[1] }, { action: "download", url, title: "Part 2" });
+});
+
+test("video-only hides on old hosts or unrelated pages and rejects part changes", async () => {
+  const old = await popupFixture(async () => ({ url: bili }), { ok: true }, [], bili);
+  assert.equal(old.videoOnly.hidden, true);
+  for (const url of [yt, mp4, "https://www.bilibili.com/bangumi/play/ep123", "https://bilibili.com.example/video/BV1234567890"]) {
+    const view = await popupFixture(async () => ({ url }), { ok: true }, [], url, false, true);
+    assert.equal(view.videoOnly.hidden, true);
+  }
+  let current = bili;
+  const changed = await popupFixture(async () => ({ url: current }), { ok: true }, [], bili, false, true);
+  current += "?p=3";
+  await changed.videoOnly.click({ isTrusted: true });
+  assert.equal(changed.downloads.length, 0);
+  assert.match(changed.connection.textContent, /变化/);
+});
+
+test("background forwards only a valid explicit Bilibili video-only request", async () => {
+  const calls = [];
+  let receive;
+  const runtime = {
+    id: "test", onMessage: { addListener: fn => { receive = fn; } },
+    sendNativeMessage: async (_, request) => {
+      calls.push(request);
+      return { ok: true, audioFormats: [], biliVideoOnly: true };
+    }
+  };
+  vm.runInNewContext(background, { chrome: { runtime }, SavePopMedia: context.SavePopMedia, importScripts() {} });
+  const send = message => new Promise(resolve => receive(message, { id: "test" }, resolve));
+  assert.equal((await send({ action: "ping", url: bili })).biliVideoOnly, true);
+  assert.equal((await send({ action: "download", url: yt, format: "video-only" })).ok, false);
+  assert.equal((await send({ action: "audio", url: bili, format: "video-only" })).ok, false);
+  const silent = { action: "download", url: bili, format: "video-only" };
+  await send(silent);
+  await send({ action: "download", url: bili });
+  assert.equal(calls.length, 3);
+  assert.deepEqual({ ...calls[1] }, silent);
+  assert.deepEqual({ ...calls[2] }, { action: "download", url: bili });
+});
+
+test("popup offers only enabled formats and retains the original one-click video action", async () => {
+  const view = await popupFixture(async () => ({ url: yt, title: "Clip" }), { ok: true }, ["mp3", "original"]);
+  assert.equal(view.audio.hidden, false);
+  assert.equal(view.choose.hidden, true);
+  assert.deepEqual(view.choices.map(option => option.hidden), [false, true, false]);
+  await view.choices[0].click({ isTrusted: false });
+  await view.choices[1].click({ isTrusted: true });
+  assert.equal(view.downloads.length, 0);
+  await view.choices[0].click({ isTrusted: true });
+  assert.equal(view.downloads[0].action, "audio");
+  assert.equal(view.downloads[0].format, "mp3");
+  assert.equal(view.download.disabled, false);
+  await view.download.click({ isTrusted: true });
+  assert.equal(view.downloads[1].action, "download");
+  assert.equal(view.downloads[1].format, undefined);
+  const legacy = await popupFixture(async () => ({ url: yt }));
+  assert.equal(legacy.audio.hidden, true);
+  assert.equal(legacy.download.disabled, false);
+});
 
 test("popup respects a negative content-script response", async () => {
   const view = await popupFixture(async () => null);
@@ -184,4 +489,151 @@ test("popup hides URL titles and offers retry after rejection", async () => {
   assert.equal(view.download.disabled, false);
   assert.equal(view.connection.dataset.state, "error");
   assert.equal(view.connection.textContent, "连接失败");
+});
+
+test("post links only accept supported sites, individual posts and media hosts", () => {
+  for (const [url, site] of [
+    ["https://www.instagram.com/p/ABC-7/?img_index=3", "Instagram"],
+    ["https://twitter.com/i/web/status/123", "X"],
+    ["https://x.com/account/status/123/video/2", "X"],
+    ["https://www.tiktok.com/@a.b/photo/73873", "TikTok"],
+    ["https://vt.tiktok.com/abc/", "TikTok"],
+    ["https://jp.pinterest.com/pin/sample--12345/", "Pinterest"],
+    ["https://i.pinimg.com/originals/a.gif", "Pinterest"]
+  ]) assert.equal(SavePopPost.parse(url).site, site);
+  for (const address of [yt, bili, "https://x.com/home", "https://instagram.com.evil.test/p/f/",
+    "https://www.tiktok.com/@somebody", "https://insecure@x.com/a/status/1",
+    "https://www.pinterest.com/", "https://x.com:4242/a/status/42"]) assert.equal(SavePopPost.parse(address), null);
+});
+
+test("image-only pages open the picker explicitly, without a video or audio task", async () => {
+  const address = "https://www.instagram.com/p/CODE/?img_index=2";
+  const view = await popupFixture(async (_, message) => message.action === "inspect-post"
+    ? { url: address, media: [{ url: "https://a.cdninstagram.com/main.jpg", type: "image" }] } : null,
+    { ok: true }, [], address + "&igsh=discard");
+  assert.equal(view.download.hidden, true);
+  assert.equal(view.choose.hidden, false);
+  await view.choose.click({ isTrusted: false });
+  assert.equal(view.native.length, 0);
+  await view.choose.click({ isTrusted: true });
+  assert.equal(view.native.length, 1);
+  assert.equal(view.native[0].host, "com.savepop.download");
+  assert.equal(view.native[0].request.url, address);
+  assert.equal(view.native[0].request.action, "select");
+  assert.equal(view.native[0].request.media.length, 1);
+  assert.equal(view.downloads.length, 0);
+});
+
+test("Pinterest uses a single direct native picker request on an old tab and rejects changed posts", async () => {
+  const url = "https://jp.pinterest.com/pin/858146904010573850/";
+  const view = await popupFixture(async () => { throw new Error("No content script"); }, { ok: true }, [], url);
+  await Promise.all([view.choose.click({ isTrusted: true }), view.choose.click({ isTrusted: true })]);
+  assert.equal(view.native.length, 1);
+  assert.deepEqual({ ...view.native[0].request }, { action: "select", url });
+  assert.equal(view.connection.dataset.state, "ready");
+  view.tab.url = "https://jp.pinterest.com/pin/123/";
+  await view.choose.click({ isTrusted: true });
+  assert.equal(view.native.length, 1);
+  assert.equal(view.downloads.length, 0);
+  assert.match(view.connection.textContent, /页面已变化/);
+});
+
+test("picker failures preserve desktop errors, distinguish missing replies and do not submit twice", async () => {
+  const url = "https://www.pinterest.com/pin/1234/";
+  for (const [reply, label] of [[null, /未确认/], [new Error("port closed"), /桌面桥接/],
+    [{ ok: false, error: "读取失败" }, /读取失败/]]) {
+    const view = await popupFixture(async () => null, reply, [], url);
+    await view.choose.click({ isTrusted: true });
+    assert.equal(view.native.length, 1);
+    assert.equal(view.downloads.length, 0);
+    assert.equal(view.choose.disabled, false);
+    assert.equal(view.connection.dataset.state, "error");
+    assert.match(view.connection.textContent, label);
+  }
+});
+
+test("video and picker remain independent on a social post", async () => {
+  const url = "https://x.com/user/status/123";
+  const view = await popupFixture(async () => ({ url }), { ok: true }, ["mp3"], url);
+  assert.equal(view.choose.hidden, false);
+  assert.equal(view.download.hidden, false);
+  await view.download.click({ isTrusted: true });
+  assert.equal(view.downloads.length, 1);
+  assert.equal(view.downloads[0].action, "download");
+  assert.equal(view.downloads[0].url, url);
+  assert.equal(view.downloads[0].media, undefined);
+  assert.equal(view.native.length, 0);
+});
+
+test("only the popup can send a bounded selection and off-site media are discarded", async () => {
+  let receive, sent;
+  const runtime = {
+    id: "test", getURL: path => "chrome-extension://test/" + path,
+    onMessage: { addListener(fn) { receive = fn; } },
+    async sendNativeMessage(_, request) { sent = request; return { ok: true }; }
+  };
+  vm.runInNewContext(background, { chrome: { runtime }, SavePopMedia: context.SavePopMedia,
+    SavePopPost, importScripts() {}, TextEncoder });
+  const media = [
+    { url: "https://localhost/b.jpg", type: "image" },
+    { url: "https://i.pinimg.com.other.test/b.jpg", type: "image" },
+    { url: "https://pbs.twimg.com/media/b.jpg", type: "image" },
+    { url: "file:///a.mp4", type: "video" },
+    ...Array.from({ length: 32 }, (_, i) => ({
+      url: "https://i.pinimg.com/originals/" + i + ".jpg?" + "p".repeat(880), type: "image" }))
+  ];
+  const request = { action: "select", url: "https://www.pinterest.com/pin/1234/?ref=ignored", media };
+  assert.equal(receive(request, { id: "test", url: request.url }, () => {}), false);
+  assert.equal(sent, undefined);
+  assert.equal(receive(request, { id: "test", url: runtime.getURL("popup.html") }, () => {}), false);
+  assert.equal(sent, undefined);
+  const view = await popupFixture(async (_, message) => message.action === "inspect-post"
+    ? { url: message.url, media } : null, { ok: true }, [], request.url);
+  await view.choose.click({ isTrusted: true });
+  assert.equal(view.native.length, 1);
+  sent = view.native[0].request;
+  assert.ok(sent.media.length && sent.media.every(m => new URL(m.url).hostname === "i.pinimg.com"));
+  assert.equal(sent.url, "https://www.pinterest.com/pin/1234/");
+  assert.ok(Buffer.byteLength(JSON.stringify(sent)) < 16384);
+});
+
+test("DOM fallback uses only the post, excludes avatars and chooses the largest matching candidate", () => {
+  const post = "https://www.instagram.com/p/abc/";
+  const photo = (src, srcset = "", avatar = false) => ({
+    tagName: "IMG", naturalWidth: 640, naturalHeight: 360, src, srcset,
+    closest: selector => avatar && selector.includes("header") ? {} : null
+  });
+  const article = {
+    querySelector: () => null,
+    querySelectorAll: selector => selector === "a[href]" ? [{ href: post }] : [
+      photo("https://a.cdninstagram.com/avatar.jpg", "", true),
+      photo("https://a.cdninstagram.com/preview.jpg",
+        "https://a.cdninstagram.com/album.jpg 1080w, https://wrong.invalid/x.jpg 2400w"),
+      photo("https://a.cdninstagram.com/album.jpg?duplicate=1"), photo("https://i.pinimg.com/x.jpg")
+    ]
+  };
+  const result = SavePopPost.inspect(post, { querySelectorAll: () => [article] });
+  assert.equal(result.length, 1);
+  assert.equal(result[0].url, "https://a.cdninstagram.com/album.jpg");
+});
+
+test("an X animated player is recognized even if playback uses a blob", () => {
+  const url = "https://x.com/demo/status/123";
+  const video = { tagName: "VIDEO", src: "blob:internal", videoWidth: 640, videoHeight: 360,
+    poster: "https://pbs.twimg.com/tweet_video_thumb/publicId.jpg", closest: () => null };
+  const article = { querySelector: () => ({ closest: () => ({ href: url }) }), querySelectorAll: () => [video] };
+  const result = SavePopPost.inspect(url, { querySelectorAll: () => [article] });
+  assert.equal(result.length, 1);
+  assert.equal(result[0].url, "https://video.twimg.com/tweet_video/publicId.mp4");
+});
+
+test("a changed tab never sends the wrong post, even without a tab URL permission", async () => {
+  let url = "https://www.tiktok.com/@creator/photo/123";
+  const view = await popupFixture(async (_, message) => message.action === "post-url" ? url : null, { ok: true }, [], "");
+  assert.equal(view.choose.hidden, false);
+  url = "https://www.tiktok.com/@creator/photo/456";
+  await view.choose.click({ isTrusted: true });
+  assert.equal(view.downloads.length, 0);
+  assert.equal(view.native.length, 0);
+  assert.equal(view.connection.dataset.state, "error");
 });

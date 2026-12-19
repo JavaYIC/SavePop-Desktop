@@ -26,6 +26,9 @@ public sealed record SavePopStorage(string Data, string Downloads, string? Downl
         return string.IsNullOrWhiteSpace(value) ? null : Path.GetFullPath(value);
     }
 
+    public static string DataDirectory(string localRoot) =>
+        DirectoryOverride("DATA_DIR") ?? Path.Combine(localRoot, CurrentName);
+
     public static SavePopStorage Open(string localRoot, string downloadsRoot)
     {
         string? dataOverride = DirectoryOverride("DATA_DIR");
@@ -35,7 +38,7 @@ public sealed record SavePopStorage(string Data, string Downloads, string? Downl
         if (dataOverride is not null)
             return new(dataOverride, downloads, downloadsOverride);
 
-        string data = Path.Combine(localRoot, CurrentName);
+        string data = DataDirectory(localRoot);
         string previous = Path.Combine(localRoot, PreviousName);
         string pending = Path.Combine(data, Pending);
         if (IsOrdinaryDirectory(previous) && Documents.Any(name => File.Exists(Path.Combine(previous, name))))

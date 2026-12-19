@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -7,8 +8,12 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
-// Usage: node tests/browser-smoke.mjs [--hover-only | loopback fixture URL] [browser executable]
-const hoverOnly = process.argv[2] === "--hover-only";
+// Usage: node tests/browser-smoke.mjs [--hover-only | loopback fixture URL] [browser executable] [--audio]
+const audio = process.argv.includes("--audio");
+const [address, browserPath] = process.argv.slice(2).filter(arg => arg !== "--audio");
+const hoverOnly = address === "--hover-only";
+if (audio) assert.ok(address && !hoverOnly && process.env.SAVEPOP_DATA_DIR && process.env.SAVEPOP_DOWNLOADS_DIR,
+  "Run the popup check with an isolated test desktop, profile and local fixture");
 const server = hoverOnly && createServer((_, response) => {
   response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
   response.end(`<!doctype html><style>body{margin:64px;min-height:1500px}
@@ -16,11 +21,11 @@ const server = hoverOnly && createServer((_, response) => {
 });
 if (server) await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const fixture = server ? new URL(`http://127.0.0.1:${server.address().port}/fixture.html`)
-  : new URL(process.argv[2] || "http://127.0.0.1:8769/fixture.html");
+  : new URL(address || "http://127.0.0.1:8769/fixture.html");
 assert.equal(fixture.protocol, "http:");
 assert.equal(fixture.hostname, "127.0.0.1", "Use only a local, synthetic video fixture");
 
-const executable = process.argv[3] || path.join(
+const executable = browserPath || path.join(
   process.env["ProgramFiles(x86)"] || "C:/Program Files (x86)",
   "Microsoft/Edge/Application/msedge.exe"
 );
@@ -101,15 +106,66 @@ async function connect(endpoint) {
   };
 }
 
+async function checkAudioPopup(targets) {
+  const manifest = JSON.parse(await readFile(path.join(extension, "manifest.json"), "utf8"));
+  const id = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex").slice(0, 32)
+    .replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
+  const url = name => `chrome-extension://${id}/${name}`;
+  const find = name => waitFor(async () => (await targets()).find(tab => tab.url === url(name)), name);
+  const worker = await connect((await find(manifest.background.service_worker)).webSocketDebuggerUrl);
+  try {
+    const opened = await worker.send("Runtime.evaluate", {
+      expression: "chrome.action.openPopup()", awaitPromise: true, userGesture: true
+    });
+    assert.ok(!opened.exceptionDetails, "open the real toolbar popup");
+  } finally {
+    worker.close();
+  }
+  const panel = await connect((await find(manifest.action.default_popup)).webSocketDebuggerUrl);
+  try {
+    for (const format of ["mp3", "m4a", "original"]) {
+      const read = async () => {
+        const state = await panel.send("Runtime.evaluate", { returnByValue: true, expression: `(() => {
+          const button = document.querySelector('[data-format="${format}"]');
+          const status = document.getElementById("connection");
+          if (!button || !status) return null;
+          const box = button.getBoundingClientRect();
+          return { ready: !button.disabled && box.width > 0, status: status.dataset.state,
+            detail: status.textContent, video: !document.getElementById("download").disabled,
+            done: button.disabled && !button.hasAttribute("aria-busy"),
+            x: box.left + box.width / 2, y: box.top + box.height / 2 };
+        })()` });
+        return state.result.value;
+      };
+      const { x, y } = await waitFor(async () => {
+        const result = await read();
+        return result?.ready && result;
+      }, format + " button");
+      for (const type of ["mousePressed", "mouseReleased"])
+        await panel.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+      const reply = await waitFor(async () => {
+        const state = await read();
+        return (state?.done || state?.status === "error") && state;
+      }, format + " acknowledgement", 15000);
+      assert.equal(reply.status, "ready", reply.detail);
+      assert.equal(reply.video, true, "audio must leave the normal video action available");
+      console.log(`Popup acknowledged ${format}.`);
+    }
+  } finally {
+    panel.close();
+  }
+}
+
 let cdp;
 try {
   const port = await waitFor(async () => {
     const data = await readFile(path.join(profile, "DevToolsActivePort"), "utf8").catch(() => "");
     return parseInt(data, 10);
   }, "the DevTools endpoint");
+  const targets = async () => (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) })).json();
   const target = await waitFor(async () => {
     try {
-      const tabs = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) })).json();
+      const tabs = await targets();
       return tabs.find(tab => tab.type === "page" && tab.url === fixture.href);
     } catch {
       return null;
@@ -187,6 +243,7 @@ try {
     assert.equal(result.state, "success", result.detail);
     assert.equal(result.detail, "已交给 SavePop");
     console.log(`Browser extension accepted a real click and received native acknowledgement (${path.basename(executable)}).`);
+    if (audio) await checkAudioPopup(targets);
   }
 } finally {
   if (server) server.close();

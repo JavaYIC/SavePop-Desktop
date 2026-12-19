@@ -44,6 +44,7 @@ public partial class MainWindow : Window
     private bool startingUpdater;
     private bool windowClosed;
     private bool refreshingSettings;
+    private PostPicker? postPicker;
 
     public MainWindow(DownloadQueue queue, SavePopSettingsStore settings)
     {
@@ -60,6 +61,8 @@ public partial class MainWindow : Window
         view.Filter = item => item is DownloadRow row && IsInSection(row) && row.Matches(search);
 
         InitializeComponent();
+        PluginsPane.CatalogChanged += RefreshAudioActions;
+        PluginsPane.Initialize(queue.Plugins);
         DownloadList.ItemsSource = view;
         InstalledVersionLabel.Text = $"当前版本 {FormatVersion(installedVersion)}";
         RefreshSettingsControls();
@@ -107,7 +110,7 @@ public partial class MainWindow : Window
                 continue;
             }
 
-            row = new DownloadRow(item);
+            row = new DownloadRow(item, queue.Plugins);
             byId.Add(item.Id, row);
             rows.Add(row);
         }
@@ -140,7 +143,9 @@ public partial class MainWindow : Window
 
     private void UpdateStorageNotice()
     {
-        var warnings = string.Join("  ", new[] { queue.HistoryWarning, settings.LoadWarning }
+        var pluginWarning = section != "Plugins" && queue.Plugins.LoadWarning is not null
+            ? "插件配置无法读取，已暂停使用。请前往「插件」处理。" : null;
+        var warnings = string.Join("  ", new[] { queue.HistoryWarning, settings.LoadWarning, pluginWarning }
             .Where(text => !string.IsNullOrWhiteSpace(text)));
         if (StorageNotice.Text == warnings) return;
         StorageNotice.Text = warnings;
@@ -303,6 +308,7 @@ public partial class MainWindow : Window
         HideFeedback();
         view.Refresh();
         UpdateSection();
+        UpdateStorageNotice();
     }
 
     private bool IsInSection(DownloadRow row) => section switch
@@ -315,12 +321,14 @@ public partial class MainWindow : Window
     private void UpdateSection()
     {
         bool showSettings = section == "Settings";
-        DownloadPane.Visibility = showSettings ? Visibility.Collapsed : Visibility.Visible;
+        bool showPlugins = section == "Plugins";
+        DownloadPane.Visibility = showSettings || showPlugins ? Visibility.Collapsed : Visibility.Visible;
         SearchPanel.Visibility = DownloadPane.Visibility;
         SettingsPane.Visibility = showSettings ? Visibility.Visible : Visibility.Collapsed;
-        if (showSettings)
+        PluginsPane.Visibility = showPlugins ? Visibility.Visible : Visibility.Collapsed;
+        if (showSettings || showPlugins)
         {
-            SectionTitle.Text = "设置";
+            SectionTitle.Text = showPlugins ? "插件" : "设置";
             return;
         }
 
@@ -401,11 +409,68 @@ public partial class MainWindow : Window
 
     private void DownloadUrlChanged(object sender, TextChangedEventArgs e)
     {
+        if (PostButton is not null)
+            PostButton.Visibility = PostAddress.Parse(UrlBox.Text.Trim()) is null ? Visibility.Collapsed : Visibility.Visible;
+        if (VideoOnlyButton is not null)
+            VideoOnlyButton.Visibility = DownloadQueue.BilibiliVideoOnlyUrl(UrlBox.Text.Trim()) is null
+                ? Visibility.Collapsed : Visibility.Visible;
         if (DownloadFeedback is not null)
             HideFeedback();
     }
 
+    private void OpenPost(object sender, RoutedEventArgs e)
+    {
+        string address = UrlBox.Text.Trim();
+        if (PostAddress.Parse(address) is not { } post) return;
+        var reply = ShowPost(post, [], address);
+        if (!reply.Ok) ShowDownloadFeedback(reply.Error!, true);
+    }
+
+    internal Task<BridgeReply> OpenPostFromEdgeAsync(PostAddress post, Protocol.PostHint[] hints, CancellationToken token) =>
+        Dispatcher.InvokeAsync(() => ShowPost(post, hints, null), DispatcherPriority.Normal, token).Task;
+
+    private BridgeReply ShowPost(PostAddress post, Protocol.PostHint[] hints, string? typedAddress)
+    {
+        if (windowClosed || startingUpdater || preparingUpdate)
+            return new(false, "SavePop 正在关闭或更新，请稍后再试。");
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        if (postPicker is { } existing)
+        {
+            if (existing.WindowState == WindowState.Minimized) existing.WindowState = WindowState.Normal;
+            existing.Activate();
+            return existing.Post.Url == post.Url && existing.Post.Requested == post.Requested
+                ? new(true) : new(false, "请先完成或关闭当前的选择下载窗口。");
+        }
+        var picker = new PostPicker(queue, post, hints);
+        if (typedAddress is null)
+        {
+            // Browser requests can arrive while the main window is on another monitor.
+            // Make the picker directly reachable from the taskbar even if Edge retains focus.
+            picker.ShowInTaskbar = true;
+            picker.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        }
+        else
+        {
+            picker.Owner = this;
+        }
+        postPicker = picker;
+        picker.Closed += (_, _) =>
+        {
+            postPicker = null;
+            if (picker.Added == 0 || windowClosed) return;
+            if (typedAddress is not null && UrlBox.Text.Trim() == typedAddress) UrlBox.Clear();
+            if (!DownloadPane.IsVisible || section == "Completed") AllSection.IsChecked = true;
+            SearchBox.Clear();
+            ShowDownloadFeedback($"已加入 {picker.Added} 项下载。", false);
+        };
+        picker.Show();
+        picker.Activate();
+        return new(true);
+    }
+
     private async void AddDownload(object sender, RoutedEventArgs e) => await AddDownloadAsync();
+
+    private async void AddVideoOnly(object sender, RoutedEventArgs e) => await AddDownloadAsync(videoOnly: true);
 
     private async void AddDownloadOnEnter(object sender, KeyEventArgs e)
     {
@@ -413,10 +478,113 @@ public partial class MainWindow : Window
             return;
 
         e.Handled = true;
+        if (Keyboard.Modifiers == ModifierKeys.Control && PostButton.IsVisible)
+        {
+            OpenPost(sender, e);
+            return;
+        }
         await AddDownloadAsync();
     }
 
-    private async Task AddDownloadAsync()
+    private void RefreshAudioActions()
+    {
+        AudioButton.Visibility = queue.Plugins.AudioFormatsFor(null).Count > 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var row in rows) row.RefreshActions();
+    }
+
+    private void OpenAudioMenu(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button button || windowClosed) return;
+        var row = button == AudioButton ? null : button.DataContext as DownloadRow;
+        var source = row is not null ? row.Source : Protocol.BridgeFrames.ReadSource(UrlBox.Text.Trim());
+        if (source is null)
+        {
+            ShowDownloadFeedback("请先粘贴有效的视频网址或直链。", true);
+            UrlBox.Focus();
+            return;
+        }
+        var formats = queue.Plugins.AudioFormatsFor(source);
+        if (formats.Count == 0)
+        {
+            ShowDownloadFeedback("当前网站没有可用的音频格式，请检查「插件」设置。", true);
+            return;
+        }
+
+        var menu = new ContextMenu
+        {
+            PlacementTarget = button,
+            Placement = PlacementMode.Bottom,
+            VerticalOffset = 4,
+            MinWidth = 172,
+            FontFamily = FontFamily,
+            FontSize = 13,
+            Background = (Brush)FindResource("Canvas"),
+            BorderBrush = (Brush)FindResource("Rule")
+        };
+        AutomationProperties.SetName(menu, "选择音频格式");
+        if (row is null && formats.Contains(Protocol.AudioFormats.Original) &&
+            PostAddress.Parse(source.AbsoluteUri) is { SupportsTikTokSound: true })
+        {
+            var sound = new MenuItem
+            {
+                Header = "下载 TikTok 配乐",
+                Tag = "tiktok-sound",
+                MinHeight = 32,
+                ToolTip = "保存帖子关联的独立音源。TikTok 提供的版本可能短于正式发行的歌曲。"
+            };
+            AutomationProperties.SetName(sound, "下载 TikTok 配乐");
+            sound.Click += async (_, _) => await AddDownloadAsync(Protocol.AudioFormats.Original, tikTokSound: true);
+            menu.Items.Add(sound);
+            menu.Items.Add(new Separator());
+        }
+        foreach (var format in formats)
+        {
+            string name = DownloadRow.AudioLabel(format);
+            var option = new MenuItem
+            {
+                Header = name,
+                Tag = format,
+                MinHeight = 32,
+                ToolTip = format switch
+                {
+                    Protocol.AudioFormats.Mp3 => "通用 MP3，高品质可变码率",
+                    Protocol.AudioFormats.M4a => "AAC 或 ALAC 音轨直接复制，其他编码转为 AAC",
+                    _ => "不转码，按来源编码自动选择文件类型"
+                }
+            };
+            AutomationProperties.SetName(option, name);
+            option.Click += async (_, _) =>
+            {
+                if (row is null) await AddDownloadAsync(format);
+                else await ExtractLocalAudioAsync(row.Id, format);
+            };
+            menu.Items.Add(option);
+        }
+        button.ContextMenu = menu;
+        menu.Closed += (_, _) => button.ContextMenu = null;
+        menu.IsOpen = true;
+    }
+
+    private async Task ExtractLocalAudioAsync(Guid videoId, string format)
+    {
+        if (windowClosed) return;
+        try
+        {
+            var result = await queue.ExtractAudioAsync(videoId, format, windowLifetime.Token);
+            if (windowClosed) return;
+            if (result.Ok)
+            {
+                SearchBox.Clear();
+                if (section == "Completed") AllSection.IsChecked = true;
+            }
+            ShowDownloadFeedback(result.Ok ? $"已加入{DownloadRow.AudioLabel(format)}提取任务。" :
+                result.Error ?? "无法提取音频。", !result.Ok);
+        }
+        catch (OperationCanceledException) when (windowClosed) { }
+    }
+
+    private async Task AddDownloadAsync(string? format = null, bool tikTokSound = false, bool videoOnly = false)
     {
         if (!AddDownloadButton.IsEnabled || windowClosed)
             return;
@@ -429,11 +597,12 @@ public partial class MainWindow : Window
             return;
         }
 
-        AddDownloadButton.IsEnabled = false;
-        AddDownloadButton.Content = "添加中…";
+        VideoOnlyButton.IsEnabled = PostButton.IsEnabled = AudioButton.IsEnabled = AddDownloadButton.IsEnabled = false;
+        if (format is null && !videoOnly) AddDownloadButton.Content = "添加中…";
         try
         {
-            var result = await queue.EnqueueAsync(new DownloadRequest(address), windowLifetime.Token);
+            var request = new DownloadRequest(address, AudioFormat: format) { TikTokSound = tikTokSound, VideoOnly = videoOnly };
+            var result = await queue.EnqueueAsync(request, windowLifetime.Token);
             if (windowClosed)
                 return;
 
@@ -446,14 +615,17 @@ public partial class MainWindow : Window
                     AllSection.IsChecked = true;
             }
             if (result.Ok ? UrlBox.Text.Length == 0 : UrlBox.Text.Trim() == address)
-                ShowDownloadFeedback(result.Ok ? "已加入下载队列。" : result.Error ?? "无法添加此下载。", !result.Ok);
+                ShowDownloadFeedback(result.Ok ? (videoOnly ? "已加入仅视频下载任务，不含音轨。" :
+                    format is null ? "已加入下载队列。" :
+                    tikTokSound ? "已加入 TikTok 配乐下载任务。" :
+                    $"已加入{DownloadRow.AudioLabel(format)}提取任务。") : result.Error ?? "无法添加此下载。", !result.Ok);
         }
         catch (OperationCanceledException) when (windowClosed) { }
         finally
         {
             if (!windowClosed)
             {
-                AddDownloadButton.IsEnabled = true;
+                VideoOnlyButton.IsEnabled = PostButton.IsEnabled = AudioButton.IsEnabled = AddDownloadButton.IsEnabled = true;
                 AddDownloadButton.Content = "添加下载";
             }
         }
@@ -476,7 +648,7 @@ public partial class MainWindow : Window
     private async void RetryDownload(object sender, RoutedEventArgs e)
     {
         if (sender is Button { DataContext: DownloadRow { CanRetry: true } row })
-            await RetryDownloadAsync(row.Id);
+            await ShowRetryResultAsync(queue.RetryAsync(row.Id, windowLifetime.Token));
     }
 
     private async void RetryWithYouTubeSignIn(object sender, RoutedEventArgs e)
@@ -484,40 +656,16 @@ public partial class MainWindow : Window
         if (sender is not Button { DataContext: DownloadRow { CanRetryWithYouTubeSignIn: true } row })
             return;
 
-        const string warning = "请选择你自己的 YouTube 登录文件（Netscape 格式的 cookies.txt）。" +
-            "持有此文件的人可能访问你的账号，请勿分享。\n\n" +
-            "SavePop 仅为本次任务使用该文件，不会自动读取浏览器。继续选择文件吗？";
-        if (MessageBox.Show(this, warning, "使用 YouTube 登录文件重试", MessageBoxButton.YesNo,
-            MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
-            return;
-
-        var picker = new OpenFileDialog
-        {
-            Title = "选择自己的 YouTube 登录文件",
-            Filter = "Netscape 格式的 Cookie 文件 (*.txt)|*.txt",
-            AddToRecent = false,
-            RestoreDirectory = true,
-            DereferenceLinks = false
-        };
-        try
-        {
-            if (picker.ShowDialog(this) == true && row.CanRetryWithYouTubeSignIn && !windowClosed)
-                await RetryDownloadAsync(row.Id, picker.FileName);
-        }
-        catch (Exception error) when (error is ExternalException or IOException or UnauthorizedAccessException)
-        {
-            if (!windowClosed)
-                ShowDownloadFeedback("无法使用该登录文件，请检查文件和读取权限。", isError: true);
-        }
+        var picker = new YouTubeRetryWindow(queue.Snapshot(), row.Id) { Owner = this };
+        if (picker.SelectedIds.Length == 0 || picker.ShowDialog() != true || windowClosed) return;
+        await ShowRetryResultAsync(queue.RetryYouTubeSelectionAsync(picker.SelectedIds, picker.SelectedFile, windowLifetime.Token));
     }
 
-    private async Task RetryDownloadAsync(Guid id, string? cookieFile = null)
+    private async Task ShowRetryResultAsync(Task<BridgeReply> request)
     {
         try
         {
-            var result = cookieFile is null
-                ? await queue.RetryAsync(id, windowLifetime.Token)
-                : await queue.RetryYouTubeAsync(id, cookieFile, windowLifetime.Token);
+            var result = await request;
             if (windowClosed)
                 return;
 
@@ -745,6 +893,7 @@ public partial class MainWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         windowClosed = true;
+        if (postPicker is { Owner: null } picker) picker.Close();
         feedbackTimer.Stop();
         feedbackTimer.Tick -= HideFeedback;
         updateTimer.Stop();

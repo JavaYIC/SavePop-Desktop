@@ -2,11 +2,35 @@ using System.Buffers.Binary;
 
 namespace SavePop.Protocol;
 
-public sealed record BridgeRequest(string? Action, string? Url, string? Title);
+public sealed record BridgeRequest(string? Action, string? Url, string? Title, string? Format = null)
+{
+    // Hints are only considered when the user asks to open the picker. Never queue them directly.
+    public PostHint[]? Media { get; init; }
+    // Only for tiktok-sound. The expiring media URL must not become a retry URL.
+    public TikTokSoundHint? Sound { get; init; }
+}
+
+public sealed record TikTokSoundHint(string? PostId, string? MusicId, string? PlayUrl, double Duration,
+    string? Title = null, string? Author = null)
+{
+    public override string ToString() => nameof(TikTokSoundHint);
+}
+
+public sealed record PostHint(string? Url, string? Type, int Width = 0, int Height = 0, int Index = 0);
+
+// Audio is an explicit action. A legacy download request never acquires an output preference.
+public static class AudioFormats
+{
+    public const string Mp3 = "mp3";
+    public const string M4a = "m4a";
+    public const string Original = "original";
+    public static bool IsSupported(string? format) => format is Mp3 or M4a or Original;
+}
 
 public static class BridgeFrames
 {
     public const string PipeName = "SavePop.Downloads.v1";
+    public const string VideoOnly = "video-only";
     public const int MaxMessageBytes = 16 * 1024;
     public const int MaxSourceLength = 8192;
 

@@ -72,3 +72,16 @@ button {
 button:hover:not(:disabled) { background: #ffce23; }
 button:focus-visible { outline: 2px solid #1c2024; outline-offset: 2px; }
 button:disabled { color: #60646c; background: #f0f0f3; cursor: default; }
+button[hidden] { display: none; }
+#download:not([hidden]) + #choose, #videoOnly { margin-top: 8px; border-color: #dcdee4; background: #fff; color: #1c2024; }
+#videoOnly:disabled { color: #60646c; background: #f0f0f3; }
+#download:not([hidden]) + #choose:hover:not(:disabled), #videoOnly:hover:not(:disabled) { background: #f5f6f8; }
+
+#audio { margin-top: 15px; padding-top: 12px; border-top: 1px solid #e8e8ec; }
+#audio h2 { margin: 0 0 7px; font-size: 12px; font-weight: 500; color: #60646c; }
+#audio div { display: flex; gap: 6px; }
+#audio #sound:not([hidden]) + div:has(button:not([hidden])) { margin-top: 6px; }
+#audio button { min-height: 34px; background: #f5f6f8; color: #1c2024; padding: 6px; }
+#audio button[hidden] { display: none; }
+#audio button:hover:not(:disabled) { background: #edf4ff; color: #245bc5; }
+#audio button:disabled { color: #60646c; }

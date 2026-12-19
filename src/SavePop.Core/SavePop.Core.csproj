@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="MediaChecks" />
+    <InternalsVisibleTo Include="DesktopChecks" />
     <ProjectReference Include="..\SavePop.Protocol\SavePop.Protocol.csproj" />
   </ItemGroup>
 </Project>

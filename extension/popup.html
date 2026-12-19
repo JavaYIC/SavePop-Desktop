@@ -18,9 +18,33 @@
       <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4" fill="none" stroke="currentColor"
         stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
     </svg>
-    下载当前视频
+    下载当前视频 · MP4
   </button>
+  <button type="button" id="choose" hidden disabled aria-describedby="media connection"
+          title="在桌面端选择这条帖子中的媒体">
+    <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor"
+         stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+      <rect x="3" y="3" width="7" height="7" rx="1.5" />
+      <rect x="14" y="3" width="7" height="7" rx="1.5" />
+      <rect x="3" y="14" width="7" height="7" rx="1.5" />
+      <path d="m14 18 2.5 2.5L22 14" />
+    </svg>
+    选择下载 · 图片、GIF、视频
+  </button>
+  <button type="button" id="videoOnly" hidden disabled aria-describedby="media connection"
+          title="只保存画面，不包含音轨">仅视频 · 无声 MP4</button>
+  <section id="audio" aria-label="提取音频" hidden>
+    <h2>提取音频</h2>
+    <button type="button" id="sound" hidden disabled aria-describedby="media connection"
+            title="下载帖子关联的独立音源，TikTok 提供的版本可能短于正式发行的歌曲">下载 TikTok 配乐</button>
+    <div>
+      <button type="button" data-format="mp3" title="保存为 MP3" disabled>MP3</button>
+      <button type="button" data-format="m4a" title="保存为 M4A，兼容的音轨直接复制" disabled>M4A</button>
+      <button type="button" data-format="original" title="保留音频编码，不转码" disabled>原始音轨</button>
+    </div>
+  </section>
   <script src="media-target.js"></script>
+  <script src="post-page.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

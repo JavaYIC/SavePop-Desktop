@@ -13,8 +13,10 @@ var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 try
 {
     await StorageChecks.Run(root, Check);
+    await PluginChecks.Run(root, origin, Check);
     await RecoverHistory();
     await InvalidHistory();
+    await VideoOnlyHistory();
     await CheckShutdown();
     await ConcurrentWork();
     await CheckPersistence();
@@ -89,6 +91,54 @@ async Task InvalidHistory()
         !(await queue.RetryYouTubeAsync(bilibili.Id, Path.Combine(directory, "unused.txt"))).Ok &&
         !(await queue.RetryYouTubeAsync(youtube.Id, "")).Ok,
         "login retry restricted to flagged YouTube jobs with explicit file selection");
+    var safe = rows[youtube.Id];
+    Check(DownloadQueue.YouTubeVerificationUrl(safe)?.AbsoluteUri == youtube.RetryUrl &&
+        DownloadQueue.YouTubeVerificationUrl(safe with { RetryUrl = youtube.RetryUrl + "&list=test" })?.AbsoluteUri == youtube.RetryUrl &&
+        DownloadQueue.YouTubeVerificationUrl(safe with { RetryUrl = "https://www.youtube.com.evil.test/watch?v=abcdefghijk" }) is null &&
+        DownloadQueue.YouTubeVerificationUrl(safe with { RetryUrl = "https://www.youtube.com/redirect?q=example" }) is null &&
+        DownloadQueue.YouTubeVerificationUrl(safe with { SourceVideoId = first.Id }) is null,
+        "verification opens only canonical YouTube videos and never local jobs");
+    Check(!(await queue.RetryYouTubeSelectionAsync([], null)).Ok &&
+        !(await queue.RetryYouTubeSelectionAsync([youtube.Id, bilibili.Id], null)).Ok &&
+        queue.Snapshot().Single(x => x.Id == youtube.Id) == safe, "reject stale or mixed selections before scheduling");
+    var missing = Path.Combine(directory, "not-selected.txt");
+    var refusal = await queue.RetryYouTubeSelectionAsync([youtube.Id], missing);
+    Check(!refusal.Ok && refusal.Error?.Contains("登录信息") == true &&
+        !refusal.Error.Contains(missing) && queue.Snapshot().Single(x => x.Id == youtube.Id) == safe,
+        "invalid file never requeues a task or discloses the selected path");
+}
+
+async Task VideoOnlyHistory()
+{
+    const string watch = "https://www.bilibili.com/video/BV1234567890";
+    Check(DownloadQueue.BilibiliVideoOnlyUrl(watch + "?track=discard&p=3")?.AbsoluteUri == watch + "?p=3" &&
+        DownloadQueue.BilibiliVideoOnlyUrl(watch + "?page=2")?.AbsoluteUri == watch + "?p=2" &&
+        DownloadQueue.BilibiliVideoOnlyUrl("https://m.bilibili.com/video/av123")?.AbsoluteUri ==
+            "https://www.bilibili.com/video/av123", "video-only validates Bilibili ID, part and canonical URL");
+    foreach (var bad in new[] { watch + "?p=2&p=1", watch + "?p=-1", watch + "/other",
+        "https://bilibili.com.example.org/video/BV1234567890", "https://www.bilibili.com/video/BVxyz" })
+        Check(DownloadQueue.BilibiliVideoOnlyUrl(bad) is null, "bad video-only target rejected");
+    string dir = root.CreateSubdirectory("bili-history").FullName;
+    var selected = new DownloadPreferences(dir, 720) { VideoOnly = true };
+    var interrupted = Row("silent", DownloadStatus.Downloading) with
+    {
+        Url = watch,
+        RetryUrl = watch + "?p=3",
+        Preferences = selected
+    };
+    var invalid = interrupted with { Id = Guid.NewGuid(), Preferences = selected with { AudioFormat = "original" } };
+    var regular = interrupted with { Id = Guid.NewGuid(), Preferences = new(dir) };
+    Check(!JsonSerializer.Serialize(regular, json).Contains("videoOnly"), "ordinary jobs retain legacy JSON");
+    File.WriteAllText(Path.Combine(dir, "downloads.json"), JsonSerializer.Serialize(new[] { interrupted, regular, invalid }, json));
+    await using var queue = Open(dir);
+    var rows = queue.Snapshot().ToDictionary(x => x.Id);
+    Check(rows[interrupted.Id].CanRetry && rows[interrupted.Id].Preferences == selected &&
+        rows[interrupted.Id].RetryUrl == watch + "?p=3", "interrupted silent job retains mode, cap and part");
+    Check(!rows[invalid.Id].CanRetry && rows[regular.Id].Preferences?.VideoOnly == false,
+        "conflicting audio and silent retry rejected without altering regular video");
+    Check(!(await queue.EnqueueAsync(new(watch, AudioFormat: "original") { VideoOnly = true })).Ok &&
+        !(await queue.EnqueueAsync(new(watch) { VideoOnly = true, TikTokSound = true })).Ok &&
+        queue.Snapshot().Count == 3, "silent mode cannot be combined with audio or soundtrack actions");
 }
 
 async Task CheckShutdown()

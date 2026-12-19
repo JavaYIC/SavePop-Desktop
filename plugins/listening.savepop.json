@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 2,
+  "id": "example.listening",
+  "name": "听力收藏",
+  "version": "1.0",
+  "hosts": ["bilibili.com", "youtube.com", "youtu.be"],
+  "audioFormats": ["mp3", "original"],
+  "folder": "听力"
+}

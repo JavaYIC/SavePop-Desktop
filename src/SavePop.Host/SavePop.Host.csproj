@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="..\SavePop.Core\SavePop.Core.csproj" />
     <ProjectReference Include="..\SavePop.Protocol\SavePop.Protocol.csproj" />
   </ItemGroup>
 </Project>

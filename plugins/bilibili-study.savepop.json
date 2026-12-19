@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "example.bilibili-study",
+  "name": "B站学习视频",
+  "version": "1.0",
+  "hosts": ["bilibili.com", "b23.tv"],
+  "folder": "学习视频",
+  "maximumVideoHeight": 1080
+}

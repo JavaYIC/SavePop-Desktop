@@ -73,9 +73,29 @@ internal static class YouTubeChecks
         login.ObserveError("ERROR: [youtube] Sign in to confirm you're not a bot.");
         check(login.RequiresSignIn && !login.CanRecover && login.Failure(null, false).RequiresYouTubeSignIn,
             "verification requires user action, not repeated anonymous requests");
+        check(login.Failure(null, false, audioOnly: true).Message.Contains("真人验证"),
+            "original audio and video share human verification guidance");
+        var machineCode = new YouTubeAttempt();
+        machineCode.ObserveError("ERROR: [youtube] LOGIN_REQUIRED");
+        check(machineCode.RequiresSignIn && !machineCode.CanRecover, "machine-readable login required state");
+        var account = new YouTubeAttempt();
+        account.ObserveError("ERROR: [youtube] Account authentication is required");
+        check(account.Failure(null, false, audioOnly: true).RequiresYouTubeSignIn,
+            "account authentication error offers login retry on original audio");
+        var expired = new YouTubeAttempt();
+        expired.ObserveError("WARNING: [youtube] The provided YouTube account cookies are no longer valid.");
+        expired.ObserveError("ERROR: [youtube] Requested format is not available");
+        check(expired.Failure(null, true, audioOnly: true).Message.Contains("已失效") && !expired.CanRecover,
+            "expired session warning survives generic format errors");
+        var restricted = new YouTubeAttempt();
+        restricted.ObserveError("ERROR: Private video. Sign in if you have access.");
+        check(!restricted.Failure(null, false, audioOnly: true).RequiresYouTubeSignIn && !restricted.CanRecover,
+            "access restrictions are not treated as a guest verification challenge");
         var throttle = new YouTubeAttempt();
         throttle.ObserveError("ERROR: fragment 3: HTTP Error 429");
         check(!throttle.CanRecover, "no automatic retry loop after rate limiting");
+        throttle.ObserveError("ERROR: Sign in to confirm you're not a bot");
+        check(!throttle.Failure(null, false).RequiresYouTubeSignIn, "rate limits take priority over login prompts");
         var blocked = new YouTubeAttempt();
         blocked.ObserveError("ERROR: This video is DRM protected");
         check(!blocked.CanRecover && !blocked.RequiresSignIn, "protected content is not a connection error");
@@ -87,7 +107,8 @@ internal static class YouTubeChecks
         string file = header + other + ".youtube.com\tTRUE\t/\tTRUE\t0\tlocale\ten\n";
         File.WriteAllText(path, file);
         string copy;
-        using (var session = YouTubeSession.Open(path)!)
+        var selection = YouTubeSession.Read(path);
+        using (var session = selection.Open())
         {
             copy = session.FileName;
             var content = File.ReadAllText(copy);
@@ -96,9 +117,16 @@ internal static class YouTubeChecks
         }
         check(!File.Exists(copy) && File.ReadAllText(path) == file, "login copy removed, original file untouched");
         File.WriteAllText(path, header + other);
+        using (var first = selection.Open())
+        using (var second = selection.Open())
+        {
+            File.WriteAllText(first.FileName, header);
+            check(first.FileName != second.FileName && File.ReadAllText(second.FileName).Contains(".youtube.com"),
+                "parallel jobs receive isolated copies of the original selection even after file replacement");
+        }
         try
         {
-            using var unexpected = YouTubeSession.Open(path);
+            _ = YouTubeSession.Read(path);
             check(false, "unrelated login file should be rejected");
         }
         catch (DownloadException ex)

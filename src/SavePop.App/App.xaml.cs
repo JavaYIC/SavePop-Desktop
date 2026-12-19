@@ -52,11 +52,11 @@ public partial class App : Application
             queue.UpdatePreferences(new DownloadPreferences(
                 settings.Current.DownloadsDirectory, settings.Current.MaximumVideoHeight,
                 settings.Current.MaximumConcurrentDownloads));
-            pipe = new PipeServer(queue);
             var window = new MainWindow(queue, settings);
             MainWindow = window;
             window.Closed += OnWindowClosed;
             window.Show();
+            pipe = new PipeServer(queue, Protocol.BridgeFrames.PipeName, window.OpenPostFromEdgeAsync);
             ReportUpdateStartup();
         }
         catch (Exception ex)

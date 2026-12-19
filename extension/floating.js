@@ -22,7 +22,8 @@
   const frame = document.createElement("div");
   frame.className = "neon";
   const button = document.createElement("button");
-  const downloadLabel = "用 SavePop 下载 MP4";
+  const zhihu = SavePopMedia.isZhihu(location.hostname);
+  const downloadLabel = zhihu ? "用 SavePop 下载当前知乎视频" : "用 SavePop 下载 MP4";
   button.type = "button";
   button.className = "download";
   button.title = downloadLabel;
@@ -43,6 +44,7 @@
   document.documentElement.append(panel);
 
   const videos = document.getElementsByTagName("video");
+  let displayedUrl = null;
   let styled = false;
   let player = null;
   let lastAddress = "";
@@ -67,8 +69,10 @@
     if (!media?.isConnected) return null;
     const video = videoIn(media);
     if (video?.mediaKeys) return null;
-    const url = SavePopMedia.downloadAddress(location.href, video?.currentSrc || video?.src);
-    return url ? { url, title: document.title } : null;
+    const card = zhihu ? media.closest(SavePopMedia.zhihuCard) : null;
+    if (zhihu && !card && /^\/pin\//.test(location.pathname) && videos.length > 1) return null;
+    const url = SavePopMedia.downloadAddress(location.href, video?.currentSrc || video?.src, card);
+    return url ? { url, title: card?.getAttribute("data-name") || document.title } : null;
   }
 
   function detailPlayerSelectors() {
@@ -81,6 +85,7 @@
   }
 
   function selectorsForPage() {
+    if (zhihu) return [SavePopMedia.zhihuCard];
     const page = SavePopMedia.videoPage(location.href);
     if (page?.startsWith("https://www.youtube.com/watch?v=")) {
       return location.pathname.startsWith("/shorts/")
@@ -104,7 +109,7 @@
   function atPointer(media) {
     if (!media?.isConnected || !pointer) return false;
     const box = media.getBoundingClientRect();
-    if (box.width < 150 || box.height < 84 || pointer.x < box.left || pointer.x > box.right
+    if (box.width < 150 || box.height < (zhihu ? 56 : 84) || pointer.x < box.left || pointer.x > box.right
       || pointer.y < box.top || pointer.y > box.bottom) return false;
     const display = getComputedStyle(media);
     return display.visibility === "visible" && Number(display.opacity) > 0 && Boolean(information(media));
@@ -126,7 +131,7 @@
         const container = hit.closest(selector);
         if (atPointer(container)) return container;
       }
-      return null;
+      if (!zhihu) return null;
     }
 
     if (hit instanceof HTMLVideoElement) return atPointer(hit) ? hit : null;
@@ -174,15 +179,30 @@
         showState("", "", downloadLabel);
       }
       setPlayer(next);
+      if (zhihu) {
+        const media = information(next);
+        displayedUrl = media?.url;
+        if (!state && media && button.title !== "用 SavePop 下载 MP4 · " + media.title) {
+          button.title = "用 SavePop 下载 MP4 · " + media.title;
+          button.setAttribute("aria-label", button.title);
+        }
+      }
       place();
     });
   }
 
-  addEventListener("pointermove", event => {
-    if (!event.isTrusted || event.pointerType === "touch") return;
+  function trackPointer(event) {
+    if (!event.isTrusted || event.pointerType === "touch" || event.sourceCapabilities?.firesTouchEvents) return;
     pointer = { x: event.clientX, y: event.clientY };
     if (player || videos.length || detailPlayerSelectors()) refreshSoon();
-  }, { capture: true, passive: true });
+  }
+  const passiveCapture = { capture: true, passive: true };
+  addEventListener("pointermove", trackPointer, passiveCapture);
+  if (zhihu) {
+    // A card can move under a stationary cursor while the article loads or scrolls.
+    addEventListener("pointerover", trackPointer, passiveCapture);
+    addEventListener("mousemove", trackPointer, passiveCapture);
+  }
 
   function clearPointer() {
     pointer = null;
@@ -245,7 +265,8 @@
     if (state === "pending" || state === "success") return;
     feedbackFor = player;
     const media = information(player);
-    if (!media) {
+    if (!media || (zhihu && (media.url !== displayedUrl || underPointer() !== player))) {
+      refreshSoon();
       showState("error", "无法识别", "没有识别到可下载的视频");
       return;
     }
@@ -261,9 +282,10 @@
 
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id || message?.action !== "inspect") return false;
-    let media = information(player);
-    if (!media && !videoIn(player)?.mediaKeys) {
-      for (const video of videos) {
+    const pinVideos = globalThis.SavePopPost?.pinVideos(location.href, document);
+    let media = !pinVideos || pinVideos.includes(player) ? information(player) : null;
+    if (!media && !videoIn(player)?.mediaKeys && !(zhihu && videos.length > 1)) {
+      for (const video of pinVideos ?? videos) {
         media = information(video);
         if (media) break;
       }

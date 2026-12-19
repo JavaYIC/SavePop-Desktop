@@ -26,12 +26,20 @@ internal sealed class YouTubeSession : IDisposable
         }
     }
 
-    public static YouTubeSession? Open(string? selectedFile)
+    // Snapshot the selection once, before jobs enter the queue. Parallel yt-dlp processes
+    // need separate writable jars, and a queued job must not reopen a changed file.
+    internal sealed class Selection(List<string> rows)
     {
-        if (selectedFile is null) return null;
+        public YouTubeSession Open() => new(rows);
+    }
+
+    public static Selection Read(string selectedFile)
+    {
         try
         {
-            if (!Path.IsPathFullyQualified(selectedFile) || selectedFile.StartsWith(@"\\", StringComparison.Ordinal))
+            if (!Path.IsPathFullyQualified(selectedFile) || selectedFile.StartsWith(@"\\", StringComparison.Ordinal)
+                || selectedFile.StartsWith("//", StringComparison.Ordinal)
+                || File.GetAttributes(selectedFile).HasFlag(FileAttributes.ReparsePoint))
                 throw Invalid();
             using var stream = File.OpenRead(selectedFile);
             if (stream.Length is 0 or > 2_097_152) throw Invalid();
@@ -58,7 +66,7 @@ internal sealed class YouTubeSession : IDisposable
                 rows.Add(string.Join('\t', fields));
             }
             if (rows.Count == 0) throw Invalid();
-            return new YouTubeSession(rows);
+            return new Selection(rows);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
             or NotSupportedException)

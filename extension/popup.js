@@ -2,8 +2,16 @@
 
 const statusText = document.getElementById("connection");
 const downloadButton = document.getElementById("download");
+const videoOnlyButton = document.getElementById("videoOnly");
+const chooseButton = document.getElementById("choose");
+const soundButton = document.getElementById("sound");
+const audioPanel = document.getElementById("audio");
+const audioButtons = [...audioPanel.querySelectorAll("button[data-format]")];
 const mediaTitle = document.getElementById("media");
 let tab;
+let openedPost;
+let openedBili;
+let sending = false;
 
 function statusMessage(text, state = "") {
   statusText.dataset.state = state;
@@ -30,27 +38,49 @@ async function currentMedia() {
   return url ? { url, title: current.title } : null;
 }
 
+async function postFor(current) {
+  if (current?.url) return SavePopPost.parse(current.url);
+  if (typeof current?.id !== "number") return null;
+  try {
+    return SavePopPost.parse(await chrome.tabs.sendMessage(current.id, { action: "post-url" }, { frameId: 0 }));
+  } catch {
+    return null;
+  }
+}
+
 async function setup() {
-  const [tabs, response] = await Promise.all([
-    chrome.tabs.query({ active: true, currentWindow: true }),
-    chrome.runtime.sendMessage({ action: "ping" })
-  ]);
-  [tab] = tabs;
+  [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const media = await currentMedia();
+  const post = openedPost = await postFor(tab);
+  const isSoundPost = post?.site === "TikTok" && Boolean(post.id);
+  const origin = SavePopMedia.webUrl(isSoundPost ? post.url : media?.url)?.origin;
+  const response = await chrome.runtime.sendMessage({ action: "ping", url: origin });
   if (!response?.ok) {
     statusMessage(response?.error || "桌面端连接失败", "error");
     return;
   }
-  const media = await currentMedia();
-  displayMedia(media);
-  if (media) statusMessage("可发送至桌面端", "ready");
+  displayMedia(media || (post && { url: post.url, title: tab.title }));
+  chooseButton.hidden = chooseButton.disabled = !post;
+  downloadButton.hidden = Boolean(post && !media);
+  if (post) statusMessage("已连接 SavePop，可选择帖子内容", "ready");
+  else if (media) statusMessage("可发送至桌面端", "ready");
   else statusMessage("当前页面未识别到可下载的视频");
   downloadButton.disabled = !media;
+  openedBili = SavePopMedia.biliVideoOnlyUrl(media?.url);
+  videoOnlyButton.hidden = videoOnlyButton.disabled = !openedBili || response.biliVideoOnly !== true;
+  for (const button of audioButtons) {
+    button.hidden = !media || !response.audioFormats?.includes(button.dataset.format);
+    button.disabled = button.hidden;
+  }
+  soundButton.hidden = soundButton.disabled = !isSoundPost || response.tikTokSound !== true;
+  audioPanel.hidden = soundButton.hidden && !audioButtons.some(button => !button.hidden);
 }
 
-downloadButton.addEventListener("click", async event => {
-  if (!event.isTrusted || downloadButton.disabled) return;
-  downloadButton.disabled = true;
-  downloadButton.setAttribute("aria-busy", "true");
+async function send(event, button, format) {
+  if (!event.isTrusted || sending || button.disabled || button.hidden) return;
+  sending = true;
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
   statusMessage("正在发送…");
   let canRetry = true;
   try {
@@ -61,19 +91,117 @@ downloadButton.addEventListener("click", async event => {
       statusMessage("当前页面未识别到可下载的视频");
       return;
     }
-    const response = await chrome.runtime.sendMessage({ action: "download", ...media });
+    const only = button === videoOnlyButton;
+    if (only && (!openedBili || SavePopMedia.biliVideoOnlyUrl(media.url) !== openedBili)) {
+      canRetry = false;
+      statusMessage("视频或分 P 已变化，请重新打开扩展", "error");
+      return;
+    }
+    const request = { url: only ? openedBili : media.url, title: media.title, action: format ? "audio" : "download" };
+    if (only) request.format = "video-only";
+    else if (format) request.format = format;
+    const response = await chrome.runtime.sendMessage(request);
     if (response?.ok) {
       canRetry = false;
-      statusMessage("已交给 SavePop", "ready");
+      statusMessage(only ? "已提交仅视频任务，不含音轨" :
+        format ? `已提交${button.textContent.trim()}提取任务` : "已交给 SavePop", "ready");
     } else {
       statusMessage(response?.error || "发送失败", "error");
     }
   } catch {
     statusMessage("发送失败，请重新打开扩展后重试", "error");
   } finally {
-    downloadButton.removeAttribute("aria-busy");
-    downloadButton.disabled = !canRetry;
+    sending = false;
+    button.removeAttribute("aria-busy");
+    button.disabled = !canRetry;
   }
-});
+}
+
+function selectionRequest(post, page) {
+  const request = { action: "select", url: post.url };
+  const media = SavePopPost.clean(post, page?.url === post.url ? page.media : []);
+  // Leave room in the 16 KiB bridge frame. The desktop can discover missing items by URL.
+  const encoder = new TextEncoder();
+  if (media.length) {
+    request.media = media;
+    while (media.length && encoder.encode(JSON.stringify(request)).length > 15872) media.pop();
+    if (!media.length) delete request.media;
+  }
+  return request;
+}
+
+async function sendPost(event, button) {
+  if (!event.isTrusted || sending || button.disabled || button.hidden) return;
+  const sound = button === soundButton;
+  sending = true;
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  statusMessage(sound ? "正在提交配乐…" : "正在打开选择窗口…");
+  let submitted = false;
+  try {
+    const current = await chrome.tabs.get(tab.id);
+    const post = await postFor(current);
+    if (!post || post.url !== openedPost?.url) {
+      statusMessage("页面已变化，请重新打开扩展", "error");
+      return;
+    }
+    let request;
+    if (sound) {
+      request = { action: "tiktok-sound", url: post.url };
+      let hint;
+      try {
+        hint = await chrome.tabs.sendMessage(tab.id, { action: "inspect-sound", url: post.url }, { frameId: 0 });
+      } catch {
+        // An older tab can still use the desktop's post reader.
+      }
+      if ((await postFor(await chrome.tabs.get(tab.id)))?.url !== post.url) {
+        statusMessage("页面已变化，请重新打开扩展", "error");
+        return;
+      }
+      if (hint?.postId === post.id && typeof hint?.playUrl === "string") {
+        const withSound = { ...request, sound: hint };
+        if (new TextEncoder().encode(JSON.stringify(withSound)).length <= 15872) request = withSound;
+      }
+    } else {
+      let page;
+      try {
+        page = await chrome.tabs.sendMessage(tab.id, { action: "inspect-post", url: post.url }, { frameId: 0 });
+      } catch {
+        // Old tabs can still use desktop post discovery.
+      }
+      request = selectionRequest(post, page);
+    }
+    // Only the trusted popup may request a picker or sound. Never retry a launch automatically.
+    let response;
+    try {
+      response = await chrome.runtime.sendNativeMessage("com.savepop.download", request);
+    } catch {
+      statusMessage("无法连接 SavePop 桌面桥接，请打开桌面端后重试", "error");
+      return;
+    }
+    if (response?.ok === true) {
+      submitted = true;
+      const confirmation = request.sound ? "已提交当前页配乐 · " + Math.round(request.sound.duration) + " 秒" :
+        "已提交 TikTok 配乐下载任务";
+      statusMessage(sound ? confirmation : "请在 SavePop 中勾选要下载的项目", "ready");
+    }
+    else statusMessage(typeof response?.error === "string" && response.error
+      ? response.error.slice(0, 200) : sound ? "桌面端未确认，请检查下载列表" : "桌面端未确认，请检查 SavePop 是否已打开选择窗口", "error");
+  } catch {
+    statusMessage("请重新打开扩展后重试", "error");
+  } finally {
+    sending = false;
+    button.disabled = sound && submitted;
+    button.removeAttribute("aria-busy");
+  }
+}
+
+chooseButton.addEventListener("click", event => sendPost(event, chooseButton));
+soundButton.addEventListener("click", event => sendPost(event, soundButton));
+downloadButton.addEventListener("click", event => send(event, downloadButton));
+videoOnlyButton.addEventListener("click", event => send(event, videoOnlyButton));
+for (const button of audioButtons) {
+  button.addEventListener("click", event => send(event, button, button.dataset.format));
+}
 
 setup().catch(() => { statusMessage("无法读取视频，请重新打开扩展", "error"); });

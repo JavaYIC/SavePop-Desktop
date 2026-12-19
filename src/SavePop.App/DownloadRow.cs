@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.IO;
 using System.Windows;
 using System.Windows.Media;
 using SavePop.Core;
@@ -9,28 +10,65 @@ public sealed class DownloadRow : INotifyPropertyChanged
 {
     private DownloadState state;
 
-    public DownloadRow(DownloadState state) => this.state = state;
+    private readonly DownloadPlugins? plugins;
+
+    public DownloadRow(DownloadState state, DownloadPlugins? plugins = null)
+    {
+        this.state = state;
+        this.plugins = plugins;
+    }
 
     public Guid Id => state.Id;
     public string Title => state.Title;
     public DownloadStatus Status => state.Status;
     public double Percent => Math.Clamp(state.Percent ?? 0, 0, 100);
     public bool HasProgress => Status == DownloadStatus.Downloading && state.Percent.HasValue;
-    public string Error => HasError ? state.Detail ?? "请重试该视频" : "";
+    public string Error => HasError ? state.Detail ?? "请重试此任务" : "";
     public bool HasError => Status == DownloadStatus.Failed;
     public string? FilePath => state.FilePath;
     public bool CanShowFile => Status == DownloadStatus.Completed && !string.IsNullOrWhiteSpace(FilePath);
+    private string? AudioFormat => state.Preferences?.AudioFormat;
+    private bool IsGif => state.Media?.Kind == PostMediaKind.Gif ||
+        FilePath?.EndsWith(".gif", StringComparison.OrdinalIgnoreCase) == true;
+    private string MediaDescription => state.Media?.Kind switch
+    {
+        PostMediaKind.Photo => "图片",
+        _ when IsGif => "GIF",
+        PostMediaKind.Video => "MP4",
+        _ when state.Preferences?.VideoOnly == true => "仅视频 MP4",
+        _ when state.Preferences?.TikTokSound == true => FilePath is null ? "TikTok 配乐" :
+            $"TikTok 配乐（{Path.GetExtension(FilePath).TrimStart('.').ToUpperInvariant()}）",
+        _ => AudioDescription
+    };
+    internal Uri? Source => Protocol.BridgeFrames.ReadSource(state.Url);
+    public bool CanExtractAudio => CanShowFile && AudioFormat is null && state.Preferences?.VideoOnly != true && Source is { } source &&
+        FilePath!.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) &&
+        plugins?.AudioFormatsFor(source).Count > 0;
+    internal void RefreshActions() => PropertyChanged?.Invoke(this, new(nameof(CanExtractAudio)));
+    internal static string AudioLabel(string format) => format switch
+    {
+        Protocol.AudioFormats.Mp3 => "MP3",
+        Protocol.AudioFormats.M4a => "M4A",
+        Protocol.AudioFormats.Original => "原始音轨",
+        _ => "音频"
+    };
+    private string AudioDescription => AudioFormat == Protocol.AudioFormats.Original && FilePath is not null
+        ? $"原始音轨（{Path.GetExtension(FilePath).TrimStart('.').ToUpperInvariant()}）"
+        : AudioFormat is null ? "" : AudioLabel(AudioFormat);
     public bool CanCancel => Status is DownloadStatus.Queued or DownloadStatus.Preparing or
         DownloadStatus.Downloading or DownloadStatus.Merging;
     public bool CanRetry => state.CanRetry && Status is (DownloadStatus.Failed or DownloadStatus.Canceled);
-    public bool CanRetryWithYouTubeSignIn => HasError && CanRetry && state.RequiresYouTubeSignIn;
+    public bool CanRetryWithYouTubeSignIn => DownloadQueue.YouTubeVerificationUrl(state) is not null;
     public bool IsActive => IsWaitingOrRunning(Status);
     public DateTimeOffset SortTime => state.CompletedAt ?? state.CreatedAt;
-    public string AccessibleName => HasError ? $"{Title}，{StatusLabel}，{Error}" : $"{Title}，{StatusLabel}";
+    public string AccessibleName => Title + (MediaDescription.Length == 0 ? "" : "，" + MediaDescription) +
+        "，" + StatusLabel + (HasError ? "，" + Error : "");
     public bool Matches(string query) => query.Length == 0 ||
         Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-        state.Url.Contains(query, StringComparison.OrdinalIgnoreCase);
-    public string Summary
+        state.Url.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+        MediaDescription.Contains(query, StringComparison.OrdinalIgnoreCase);
+    public string Summary => MediaDescription.Length == 0 ? Activity : $"{MediaDescription}  ·  {Activity}";
+    private string Activity
     {
         get
         {
@@ -79,7 +117,10 @@ public sealed class DownloadRow : INotifyPropertyChanged
         DownloadStatus.Preparing => "正在解析",
         DownloadStatus.Downloading when HasProgress => $"下载中 {Percent:0}%",
         DownloadStatus.Downloading => "下载中",
-        DownloadStatus.Merging => "正在合并",
+        DownloadStatus.Merging when state.Media?.Kind == PostMediaKind.Gif => "生成动图",
+        DownloadStatus.Merging when state.Preferences?.TikTokSound == true => "正在校验",
+        DownloadStatus.Merging when state.Preferences?.VideoOnly == true => "正在封装",
+        DownloadStatus.Merging => AudioFormat is not null ? "正在提取" : "正在合并",
         DownloadStatus.Canceling => "正在取消",
         DownloadStatus.Canceled => "已取消",
         DownloadStatus.Completed => "已完成",
@@ -89,6 +130,8 @@ public sealed class DownloadRow : INotifyPropertyChanged
 
     public string Glyph => Status switch
     {
+        DownloadStatus.Completed when AudioFormat is not null => "\uE8D6",
+        DownloadStatus.Completed when state.Media?.Kind == PostMediaKind.Photo || IsGif => "\uEB9F",
         DownloadStatus.Completed => "\uE8B2",
         DownloadStatus.Failed => "\uE7BA",
         DownloadStatus.Canceled or DownloadStatus.Canceling => "\uE711",

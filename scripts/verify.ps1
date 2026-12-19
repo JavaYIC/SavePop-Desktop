@@ -37,7 +37,7 @@ try {
     foreach ($test in 'BridgeChecks', 'QueueChecks', 'MediaChecks', 'DesktopChecks') {
         $arguments = @('run', '--project', "tests/$test", '--no-build', '-c', 'Release')
         if ($test -eq 'MediaChecks') { $arguments += @('--', $Ffmpeg) }
-        if ($test -eq 'DesktopChecks') { $arguments += @('--', $out.FullName) }
+        if ($test -eq 'DesktopChecks') { $arguments += @('--', $out.FullName, $Ffmpeg) }
         Invoke-Checked $sdk $arguments
     }
     foreach ($file in Get-ChildItem -Path 'extension/*.js', 'tests/*.mjs' -File) {

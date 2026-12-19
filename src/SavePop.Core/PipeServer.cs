@@ -12,14 +12,18 @@ public sealed class PipeServer : IAsyncDisposable
 
     public PipeServer(DownloadQueue queue) : this(queue, BridgeFrames.PipeName) { }
 
-    public PipeServer(DownloadQueue queue, string pipeName)
+    public PipeServer(DownloadQueue queue, string pipeName) : this(queue, pipeName, null) { }
+
+    public PipeServer(DownloadQueue queue, string pipeName,
+        Func<PostAddress, PostHint[], CancellationToken, Task<BridgeReply>>? showPicker)
     {
         ArgumentNullException.ThrowIfNull(queue);
         ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
-        server = ServeAsync(queue, pipeName);
+        server = ServeAsync(queue, pipeName, showPicker);
     }
 
-    private async Task ServeAsync(DownloadQueue queue, string pipeName)
+    private async Task ServeAsync(DownloadQueue queue, string pipeName,
+        Func<PostAddress, PostHint[], CancellationToken, Task<BridgeReply>>? showPicker)
     {
         while (!stop.IsCancellationRequested)
         {
@@ -39,9 +43,21 @@ public sealed class PipeServer : IAsyncDisposable
                     var request = JsonSerializer.Deserialize<BridgeRequest>(bytes, Json);
                     result = request switch
                     {
+                        { Sound: not null, Action: not "tiktok-sound" } => new(false, "配乐信息与操作不匹配。"),
                         { Action: "ping" } => new(true),
-                        { Action: "download", Url: { } url } =>
+                        { Action: "select", Format: null, Media: null or { Length: <= PostAddress.Limit } } when
+                            showPicker is not null && PostAddress.Parse(request.Url) is { } post =>
+                            await showPicker(post, request.Media ?? [], requestTimeout.Token).ConfigureAwait(false),
+                        { Action: "download", Url: { } url, Format: null, Media: null } =>
                             await queue.EnqueueAsync(new(url, request.Title), requestTimeout.Token).ConfigureAwait(false),
+                        { Action: "download", Url: { } url, Format: BridgeFrames.VideoOnly, Media: null } =>
+                            await queue.EnqueueAsync(new(url, request.Title) { VideoOnly = true }, requestTimeout.Token).ConfigureAwait(false),
+                        { Action: "tiktok-sound", Url: { } url, Format: null, Media: null } =>
+                            await queue.EnqueueAsync(new(url, AudioFormat: AudioFormats.Original)
+                            { TikTokSound = true, SoundHint = request.Sound },
+                                requestTimeout.Token).ConfigureAwait(false),
+                        { Action: "audio", Url: { } url, Format: { } format, Media: null } when AudioFormats.IsSupported(format) =>
+                            await queue.EnqueueAsync(new(url, request.Title, format), requestTimeout.Token).ConfigureAwait(false),
                         _ => new(false, "下载请求格式不正确。")
                     };
                 }

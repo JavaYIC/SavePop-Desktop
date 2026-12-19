@@ -5,7 +5,8 @@ namespace SavePop.Core;
 internal sealed class YouTubeAttempt
 {
     public YouTubeProgress Progress { get; } = new();
-    public bool RequiresSignIn { get; private set; }
+    public bool RequiresSignIn => (loginRequired || expiredSession) && !restricted && !rateLimited;
+    private bool loginRequired, expiredSession, humanCheck;
     private bool restricted, rateLimited, networkFailure, fragmentFailure, exhaustedDownload, unavailable;
 
     // stdout and stderr drain independently. The selected protocol can arrive after the error.
@@ -18,8 +19,11 @@ internal sealed class YouTubeAttempt
             !line.Contains("WARNING:", StringComparison.OrdinalIgnoreCase)) return;
         bool Has(string text) => line.Contains(text, StringComparison.OrdinalIgnoreCase);
         bool error = Has("ERROR:");
-        RequiresSignIn |= error && (Has("sign in") || Has("login required") || Has("confirm your age")
-            || Has("not a bot") || Has("cookies are no longer valid") || Has("requires authentication"));
+        humanCheck |= error && (Has("not a bot") || Has("not a robot") || Has("不是机器人") || Has("不是機器人"));
+        expiredSession |= Has("cookies are no longer valid") || Has("cookies have expired");
+        loginRequired |= error && (humanCheck || Has("sign in") || Has("login required") || Has("LOGIN_REQUIRED")
+            || Has("confirm your age") || Has("requires authentication") || Has("account authentication is required")
+            || Has("登录以确认") || Has("登入以確認"));
         restricted |= error && (Has("drm") || Has("members-only") || Has("private video") || Has("not available in your country"));
         rateLimited |= Has("HTTP Error 429") || Has("too many requests");
         unavailable |= error && (Has("requested format is not available") || Has("no video formats"));
@@ -32,13 +36,18 @@ internal sealed class YouTubeAttempt
     public bool CanRecover => !RequiresSignIn && !restricted && !rateLimited &&
         (IncompleteMedia || networkFailure);
 
-    public DownloadException Failure(string? diagnostic, bool authenticated)
+    public DownloadException Failure(string? diagnostic, bool authenticated, bool audioOnly = false)
     {
         if (restricted) return new("该视频受保护或当前账号没有访问权限。");
-        if (RequiresSignIn)
-            return new(authenticated ? "YouTube 未接受此次登录，请在网站验证后再试。"
-                : "YouTube 要求登录或验证。可在网页完成验证后选择登录重试。", requiresYouTubeSignIn: true);
         if (rateLimited) return new("YouTube 暂时限制请求，请稍后再试。");
+        if (expiredSession && authenticated)
+            return new("YouTube 登录信息已失效，请重新验证后选择新的登录文件。", requiresYouTubeSignIn: true);
+        if (RequiresSignIn)
+            return new(authenticated ? "YouTube 未接受此次登录，请在网站验证后再试。" :
+                humanCheck ? "YouTube 要求真人验证。网络恢复后可重试，或选择「登录重试」。" :
+                "YouTube 要求登录。请使用「登录重试」处理。", requiresYouTubeSignIn: true);
+        if (audioOnly) return new(diagnostic ?? (networkFailure ? "YouTube 音频连接中断，请稍后重试。" :
+            "YouTube 音频下载未完成，请检查视频可用性后重试。"));
         if (IncompleteMedia)
             return new("YouTube 视频分片不完整，已停止保存。请稍后重试。");
         if (networkFailure) return new("YouTube 媒体连接中断，请稍后重试。");

@@ -2,6 +2,8 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using SavePop.Core;
 using SavePop.Protocol;
 
 namespace SavePop.Host;
@@ -63,12 +65,27 @@ internal static class Program
         var request = JsonSerializer.Deserialize<BridgeRequest>(data, Json);
         if (request?.Action == "ping")
         {
-            return File.Exists(AppPath)
-                ? new Reply(true)
-                : new Reply(false, "找不到 SavePop 桌面端，请检查安装目录。");
+            if (!File.Exists(AppPath)) return new Reply(false, "找不到 SavePop 桌面端，请检查安装目录。");
+            if (BridgeFrames.ReadSource(request.Url) is not { } origin) return new Reply(true);
+            // A popup may query available actions without starting the app or migrating a profile.
+            string workspace = SavePopStorage.DataDirectory(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+            var formats = DownloadPlugins.ReadAudioFormats(workspace, origin);
+            return new Reply(true, AudioFormats: formats, TikTokSound: formats.Contains(AudioFormats.Original) &&
+                origin.IdnHost is "www.tiktok.com" or "m.tiktok.com" or "tiktok.com",
+                BiliVideoOnly: origin.IsDefaultPort && origin.IdnHost is "www.bilibili.com" or "bilibili.com" or "m.bilibili.com");
         }
 
-        if (request?.Action != "download" || BridgeFrames.ReadSource(request.Url) is null)
+        if (request is not ({ Action: "download", Format: null, Media: null } or { Action: "audio", Media: null }
+                or { Action: "download", Format: BridgeFrames.VideoOnly, Media: null }
+                or { Action: "tiktok-sound", Format: null, Media: null }
+                or { Action: "select", Format: null, Media: null or { Length: <= PostAddress.Limit } }) ||
+            request.Sound is not null && request.Action != "tiktok-sound" ||
+            request.Format == BridgeFrames.VideoOnly && DownloadQueue.BilibiliVideoOnlyUrl(request.Url) is null ||
+            request.Action == "tiktok-sound" && PostAddress.Parse(request.Url) is not { SupportsTikTokSound: true } ||
+            request.Action == "select" && PostAddress.Parse(request.Url) is null ||
+            request.Action == "audio" && !AudioFormats.IsSupported(request.Format) ||
+            BridgeFrames.ReadSource(request.Url) is null)
         {
             return new Reply(false, "请选择有效的 HTTP 或 HTTPS 视频地址。");
         }
@@ -120,5 +137,8 @@ internal static class Program
         }
     }
 
-    private sealed record Reply(bool Ok, string? Error = null);
+    private sealed record Reply(bool Ok, string? Error = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? AudioFormats = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool TikTokSound = false,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool BiliVideoOnly = false);
 }

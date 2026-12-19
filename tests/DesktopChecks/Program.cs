@@ -17,7 +17,7 @@ using System.Xml.Linq;
 using SavePop.App;
 using SavePop.Core;
 
-internal static class DesktopChecks
+internal static partial class DesktopChecks
 {
     // Pumping WPF's dispatcher also invokes App.OnStartup. Load the real theme without
     // opening user history, claiming the desktop mutex or starting a second pipe server.
@@ -69,7 +69,8 @@ internal static class DesktopChecks
             new[] { second, failed, first }, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        var queue = new DownloadQueue(run, store.Current.DownloadsDirectory, run);
+        string ffmpeg = args.Length > 1 ? Path.GetFullPath(args[1]) : "ffmpeg";
+        var queue = new DownloadQueue(run, store.Current.DownloadsDirectory, Path.GetDirectoryName(ffmpeg) ?? run);
         var window = new MainWindow(queue, store)
         {
             Left = -20000,
@@ -81,6 +82,8 @@ internal static class DesktopChecks
         T Get<T>(string name) where T : FrameworkElement => (T)window.FindName(name);
         var list = Get<ListBox>("DownloadList");
         var add = Get<Button>("AddDownloadButton");
+        var audio = Get<Button>("AudioButton");
+        const string extract = "从已完成视频提取音频";
         var url = Get<TextBox>("UrlBox");
         var search = Get<TextBox>("SearchBox");
         var upgrade = Get<Button>("UpdateButton");
@@ -102,6 +105,11 @@ internal static class DesktopChecks
             var patch = CheckReleaseSelection(window, upgrade);
             Check(((DownloadRow)list.Items[0]).Id == first.Id, "newest completion first");
             Check(ActionFor(first.Id, "在文件夹中显示").IsVisible, "completed file action");
+            Check(ActionFor(first.Id, extract).IsVisible && !ActionFor(failed.Id, extract).IsVisible,
+                "local audio only offered on completed videos");
+            var silentRow = new DownloadRow(first with { Preferences = new DownloadPreferences(media) { VideoOnly = true } }, queue.Plugins);
+            Check(!silentRow.CanExtractAudio && silentRow.Summary.Contains("仅视频") && silentRow.Matches("仅视频"),
+                "silent job labelled, searchable and cannot offer audio extraction");
             Check(ActionFor(failed.Id, "重试下载").IsVisible, "recoverable failure action");
             const string signInAction = "使用 YouTube 登录文件重试";
             Check(!ActionFor(failed.Id, signInAction).IsVisible, "ordinary failure hides YouTube sign-in");
@@ -110,9 +118,29 @@ internal static class DesktopChecks
                 window.Width = width;
                 window.Height = height;
                 window.UpdateLayout();
-                Check(new FrameworkElement[] { url, search, add, Get<Button>("FolderButton") }
-                    .All(control => Fits(control, window)), $"download layout {width}");
+                Check(new FrameworkElement[] { url, search, add, audio, ActionFor(first.Id, extract), Get<Button>("FolderButton") }
+                    .All(control => Fits(control, window)) && url.ActualWidth >= 185 &&
+                    url.TranslatePoint(new Point(url.ActualWidth, 0), window).X <= audio.TranslatePoint(new Point(), window).X &&
+                    audio.TranslatePoint(new Point(audio.ActualWidth, 0), window).X <= add.TranslatePoint(new Point(), window).X,
+                    $"download layout {width}");
                 Render(window, Path.Combine(run, $"library-{width}.png"));
+                url.Text = "https://www.instagram.com/p/Sample02/?img_index=2";
+                window.UpdateLayout();
+                var choose = Get<Button>("PostButton");
+                Check(Fits(choose, window) && url.ActualWidth >= 120 &&
+                    url.TranslatePoint(new Point(url.ActualWidth, 0), window).X <= choose.TranslatePoint(new Point(), window).X &&
+                    choose.TranslatePoint(new Point(choose.ActualWidth, 0), window).X <= audio.TranslatePoint(new Point(), window).X,
+                    $"social post entry layout {width}");
+                url.Text = "https://www.bilibili.com/video/BV1234567890";
+                window.UpdateLayout();
+                var only = Get<Button>("VideoOnlyButton");
+                Check(Fits(only, window) && url.ActualWidth >= 120 &&
+                    url.TranslatePoint(new Point(url.ActualWidth, 0), window).X <= only.TranslatePoint(new Point(), window).X &&
+                    only.TranslatePoint(new Point(only.ActualWidth, 0), window).X <= audio.TranslatePoint(new Point(), window).X,
+                    $"independent Bilibili video-only action fits at {width}");
+                Check(!choose.IsVisible && add.IsEnabled, "ordinary MP4 link keeps original download button");
+                url.Clear();
+                Check(!only.IsVisible, "video-only hides when Bilibili link is removed");
                 window.SetAvailableUpdate(patch);
                 window.UpdateLayout();
                 var title = Get<TextBlock>("SectionTitle");
@@ -129,6 +157,24 @@ internal static class DesktopChecks
                 Check(!list.IsVisible && !search.IsVisible && Fits(upgrade, window) && Fits(Get<ComboBox>("VideoQualityBox"), window) &&
                     Fits(Get<ComboBox>("DownloadConcurrencyBox"), window), $"settings layout {width}");
                 Render(window, Path.Combine(run, $"settings-{width}.png"));
+                Get<RadioButton>("PluginsSectionButton").IsChecked = true;
+                window.UpdateLayout();
+                var page = Get<PluginPage>("PluginsPane");
+                var organizer = Children(page).OfType<CheckBox>().Single(box => AutomationProperties.GetName(box) == "按网站归档");
+                var audioSwitch = Children(page).OfType<CheckBox>().Single(box => AutomationProperties.GetName(box) == "音频提取");
+                // WPF rounds layout to device pixels. At 125% a 38 DIP switch renders at 48 px (38.4 DIP).
+                double scale = VisualTreeHelper.GetDpi(organizer).DpiScaleX;
+                Check(organizer.Width == 38 && Math.Abs(organizer.ActualWidth * scale - Math.Round(38 * scale)) < 0.001,
+                    $"plugin switch width {organizer.ActualWidth} DIP at {scale:P0}");
+                Check(title.Text == "插件" && !list.IsVisible && !search.IsVisible && !folder.IsVisible &&
+                    Fits(audioSwitch, window) && audioSwitch.IsChecked == true &&
+                    Fits(upgrade, window) && Fits(organizer, window) &&
+                    Fits(page.ImportButton, window) && Fits(page.ExampleButton, window) &&
+                    page.ExampleButton.TranslatePoint(new Point(page.ExampleButton.ActualWidth, 0), window).X <=
+                    page.ImportButton.TranslatePoint(new Point(), window).X &&
+                    Get<Button>("FolderButton").TranslatePoint(new Point(), window).Y >
+                    settings.TranslatePoint(new Point(0, settings.ActualHeight), window).Y,
+                    $"plugin layout and switch at {width}x{height}");
                 window.SetAvailableUpdate(null);
                 all.IsChecked = true;
             }
@@ -137,6 +183,10 @@ internal static class DesktopChecks
             window.Width = 700;
             window.Height = 460;
             window.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+            window.UpdateLayout();
+            Get<RadioButton>("PluginsSectionButton").IsChecked = true;
+            CheckPluginPage(window, queue, run);
+            all.IsChecked = true;
             window.UpdateLayout();
             var retryRow = list.Items.Cast<DownloadRow>().Single(row => row.Id == failed.Id);
             var signIn = failed with
@@ -154,6 +204,7 @@ internal static class DesktopChecks
                 retry.TranslatePoint(new Point(0, retry.ActualHeight), window).Y <= login.TranslatePoint(new Point(), window).Y,
                 "YouTube sign-in and ordinary retry fit at minimum width");
             Render(window, Path.Combine(run, "youtube-sign-in-700.png"));
+            CheckYouTubeRetry(signIn, media);
             retryRow.Update(signIn with { CanRetry = false });
             Check(!ActionFor(failed.Id, signInAction).IsVisible, "non-retryable failure hides YouTube sign-in");
             retryRow.Update(signIn with { Status = DownloadStatus.Canceled });
@@ -186,6 +237,9 @@ internal static class DesktopChecks
             Check(list.Items.Count == 0 && !list.IsVisible, "empty active section");
             Render(window, Path.Combine(run, "empty.png"));
             url.Text = "file:///test.mp4";
+            Click(audio);
+            Check(feedback.IsVisible && audio.ContextMenu is null && queue.Snapshot().Count == 3,
+                "audio rejects local paths typed into URL field");
             Click(add);
             Check(feedback.IsVisible && queue.Snapshot().Count == 3, "invalid URL shown without enqueue");
             window.SetAvailableUpdate(patch);
@@ -195,6 +249,8 @@ internal static class DesktopChecks
             Wait(() => add.IsEnabled && list.Items.Count == 1 && url.Text == "", "Enter adds a job");
             Check(upgrade.IsVisible && !upgrade.IsEnabled, "running download disables restart");
             var active = (DownloadRow)list.Items[0];
+            Check(queue.Snapshot().Single(item => item.Id == active.Id).Preferences?.AudioFormat is null,
+                "Enter always queues the normal video even with audio actions enabled");
             Click(ActionFor(active.Id, "取消下载"));
             Wait(() => list.Items.Count == 0, "cancel removes job from active view");
             Check(upgrade.IsVisible && upgrade.IsEnabled, "empty queue re-enables restart");
@@ -203,13 +259,106 @@ internal static class DesktopChecks
             Wait(() => active.IsActive && list.Items.Count == 4, "retry same ID");
             Click(ActionFor(active.Id, "取消下载"));
             Wait(() => active.Status == DownloadStatus.Canceled, "cancel retry");
+            void ChooseAudio(Button button, string format)
+            {
+                Click(button);
+                var menu = button.ContextMenu!;
+                Check(menu.IsOpen && menu.Items.Cast<MenuItem>().Select(mi => (string)mi.Tag)
+                    .SequenceEqual(new[] { "mp3", "m4a", "original" }), "all three audio actions available");
+                var item = menu.Items.Cast<MenuItem>().Single(mi => (string)mi.Tag == format);
+                item.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent, item));
+                menu.IsOpen = false;
+            }
+            url.Text = active.Source!.AbsoluteUri;
+            ChooseAudio(audio, "mp3");
+            Wait(() => add.IsEnabled && list.Items.Count == 5 && url.Text == "", "URL audio enqueued");
+            var pendingAudio = queue.Snapshot().Single(item => item.Preferences?.AudioFormat == "mp3");
+            Click(ActionFor(pendingAudio.Id, "取消下载"));
+            Wait(() => queue.Snapshot().Single(item => item.Id == pendingAudio.Id).Status == DownloadStatus.Canceled,
+                "audio URL job cancels normally");
+            Directory.CreateDirectory(media);
+            var fixture = new ProcessStartInfo(ffmpeg)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                ArgumentList = { "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:d=1",
+                    "-f", "lavfi", "-i", "sine=duration=1", "-c:v", "mpeg4", "-c:a", "aac", first.FilePath! }
+            };
+            using var fixtureProcess = Process.Start(fixture)!;
+            Check(fixtureProcess.WaitForExit(8000) && fixtureProcess.ExitCode == 0, "local video fixture created");
+            url.Text = "https://example.invalid/keep-typed-text";
+            ChooseAudio(ActionFor(first.Id, extract), "original");
+            Wait(() => list.Items.Cast<DownloadRow>().Any(item => item.CanShowFile &&
+                item.Summary.Contains("原始音轨")), "WPF extracts local audio through the queue");
+            var localAudio = list.Items.Cast<DownloadRow>().Single(item => item.Summary.Contains("原始音轨"));
+            Check(File.Exists(localAudio.FilePath) && localAudio.FilePath.EndsWith(".m4a") &&
+                url.Text.EndsWith("/keep-typed-text") && !ActionFor(localAudio.Id, extract).IsVisible &&
+                ActionFor(localAudio.Id, "在文件夹中显示").IsVisible, "audio result can be located and cannot recurse");
+            search.Text = "M4A";
+            Check(list.Items.Count == 1 && ((DownloadRow)list.Items[0]).Id == localAudio.Id, "search by output format");
         }
         finally
         {
             queue.DisposeAsync().AsTask().GetAwaiter().GetResult();
             window.Close();
         }
+        CheckPostWindow(run, ffmpeg);
         CheckLongHistory(run, media, first);
+    }
+
+    private static void CheckPluginPage(MainWindow window, DownloadQueue queue, string run)
+    {
+        window.UpdateLayout();
+        var page = (PluginPage)window.FindName("PluginsPane");
+        bool Done(Task<bool> task, string operation)
+        {
+            Wait(() => task.IsCompleted, operation);
+            window.UpdateLayout();
+            return task.GetAwaiter().GetResult();
+        }
+        void Toggle(string name)
+        {
+            var box = Children(page).OfType<CheckBox>().Single(box => AutomationProperties.GetName(box) == name);
+            Check(box.IsEnabled && box.IsVisible, "accessible plugin switch " + name);
+            var provider = (System.Windows.Automation.Provider.IToggleProvider)
+                new System.Windows.Automation.Peers.CheckBoxAutomationPeer(box);
+            provider.Toggle();
+            Wait(() => page.PluginList.IsEnabled, "plugin toggle saved");
+            window.UpdateLayout();
+        }
+        const string organizer = "按网站归档", custom = "B站学习视频", audio = "音频提取";
+        Toggle(audio);
+        Check(window.AudioButton.Visibility == Visibility.Collapsed && page.PluginCount.Text == "已启用 0 / 2",
+            "disabling audio removes the action without changing video rules");
+        Toggle(audio);
+        Check(window.AudioButton.Visibility == Visibility.Visible, "audio action returns without restart");
+        Toggle(organizer);
+        Check(queue.Plugins.Snapshot()[0].Enabled && page.PluginCount.Text == "已启用 2 / 2",
+            "organizer enabled via WPF automation");
+        var sample = Path.Combine(run, "test.savepop.json");
+        Check(Done(page.ExportAsync(sample), "export embedded plugin") && File.Exists(sample),
+            "export example from real desktop assembly");
+        Check(Done(page.ImportAsync(sample), "import plugin") && queue.Plugins.Snapshot() is
+            [{ Enabled: true }, { Enabled: true }, { Enabled: false }] && page.PluginList.Items.Count == 3,
+            "import visible but inactive with existing plugin preserved");
+        Check(!Done(page.ImportAsync(sample), "reject duplicate plugin") && page.Notice.IsVisible &&
+            page.Feedback.Text.Contains("已安装") && page.PluginList.Items.Count == 3,
+            "duplicate plugin error shown without replacing anything");
+        Toggle(custom);
+        var remove = Children(page).OfType<Button>().Single(b => AutomationProperties.GetName(b) == "移除 " + custom);
+        Check(page.PluginCount.Text == "已启用 3 / 3" && Fits(remove, window) &&
+            Children(page).OfType<CheckBox>().All(box => box.IsChecked == true && Fits(box, window)),
+            "custom plugin active and removal accessible at minimum window width");
+        Toggle(organizer);
+        Check(Done(page.RemoveAsync("example.bilibili-study"), "remove plugin") &&
+            page.PluginCount.Text == "已启用 1 / 2" && File.Exists(sample) &&
+            Children(page).OfType<CheckBox>().Single(box => AutomationProperties.GetName(box) == organizer).IsChecked == false,
+            "remove and disable without deleting example");
+        using (File.Open(Path.Combine(run, "plugins.json"), FileMode.Open, FileAccess.Read, FileShare.None))
+            Toggle(organizer);
+        Check(!queue.Plugins.Snapshot()[0].Enabled && page.Notice.IsVisible &&
+            Children(page).OfType<CheckBox>().Single(box => AutomationProperties.GetName(box) == organizer).IsChecked == false,
+            "failed plugin switch restores control and reports error");
     }
 
     private static SavePopUpdate CheckReleaseSelection(MainWindow window, Button button)
@@ -301,6 +450,46 @@ internal static class DesktopChecks
             window.Close();
             queue.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
+    }
+
+    private static void CheckYouTubeRetry(DownloadState signIn, string media)
+    {
+        var audio = signIn with
+        {
+            Id = Guid.NewGuid(),
+            RetryUrl = "https://www.youtube.com/watch?v=01234567890",
+            Preferences = new DownloadPreferences(media) { AudioFormat = "original" },
+            Title = new string('长', 180)
+        };
+        var ignored = signIn with { Id = Guid.NewGuid(), RequiresYouTubeSignIn = false };
+        var dialog = new YouTubeRetryWindow([audio, ignored, signIn], signIn.Id)
+        {
+            Left = -20000,
+            Top = -20000,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            ShowActivated = false,
+            Width = 460,
+            Height = 390
+        };
+        try
+        {
+            dialog.Show();
+            dialog.UpdateLayout();
+            var boxes = Children(dialog.Choices).OfType<CheckBox>().ToArray();
+            Check(boxes.Length == 2 && dialog.SelectedIds.SequenceEqual([signIn.Id]) &&
+                AutomationProperties.GetName(boxes[1]).Contains("原始音轨") && dialog.SelectedFile is null,
+                "only current YouTube failure is selected and audio format is identified");
+            Check(Fits(dialog.Login, dialog) && Fits(dialog.Guest, dialog) &&
+                Children(dialog.Choices).OfType<Button>().Count(b => Fits(b, dialog)) == 2,
+                "YouTube verification controls fit at minimum width");
+            boxes[0].SetCurrentValue(ToggleButton.IsCheckedProperty, false);
+            Check(!dialog.Login.IsEnabled && !dialog.Guest.IsEnabled && dialog.SelectedIds.Length == 0,
+                "no retry without explicit selection");
+            foreach (var box in boxes) box.SetCurrentValue(ToggleButton.IsCheckedProperty, true);
+            Check(dialog.Login.IsEnabled && dialog.Guest.IsEnabled && dialog.SelectedIds.SequenceEqual([signIn.Id, audio.Id]),
+                "batch retry selects both failed formats and no unrelated job");
+        }
+        finally { dialog.Close(); }
     }
 
     private static bool Fits(FrameworkElement element, Window window)

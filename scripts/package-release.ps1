@@ -100,7 +100,7 @@ function Copy-SavePopExtension([string]$Destination) {
         }
     }
     $null = New-Item -ItemType Directory -Path (Join-Path $Destination 'icons')
-    $edgeFiles = 'manifest.json', 'NOTICE.txt', 'background.js', 'media-target.js', 'floating.css', 'floating.js',
+    $edgeFiles = 'manifest.json', 'NOTICE.txt', 'background.js', 'media-target.js', 'post-page.js', 'floating.css', 'floating.js',
         'popup.html', 'popup.css', 'popup.js', 'icons/savepop-16.png', 'icons/savepop-32.png',
         'icons/savepop-48.png', 'icons/savepop-128.png'
     foreach ($name in $edgeFiles) {

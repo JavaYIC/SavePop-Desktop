@@ -3,6 +3,8 @@
 
   const youtubeHost = /^(?:[\w-]+\.)*(?:youtube\.com|youtube-nocookie\.com)$|^youtu\.be$/;
   const bilibiliHost = /^(?:[\w-]+\.)*bilibili\.com$/;
+  const zhihuHosts = new Set(["zhihu.com", "www.zhihu.com", "zhuanlan.zhihu.com"]);
+  const zhihuCard = "[data-lens-id], a.video-box, .VideoCard";
   const directMedia = /\.(?:mp4|m4v|m3u8|mpd)$/i;
   const maxUrlLength = 8192; // Matches BridgeFrames.MaxSourceLength.
 
@@ -20,9 +22,39 @@
     return null;
   }
 
+  function zhihuVideo(value) {
+    let url = webUrl(value);
+    if (url?.origin === "https://link.zhihu.com" && url.pathname === "/") {
+      url = webUrl(url.searchParams.get("target"));
+    }
+    if (!url || !["https://www.zhihu.com", "https://zhihu.com", "https://v.vzuu.com"].includes(url.origin)) return null;
+    const id = /^\/video\/(\d{8,20})\/?$/.exec(url.pathname)?.[1];
+    return id ? "https://www.zhihu.com/video/" + id : null;
+  }
+
+  // Only inspect the current card. Keep 19-digit lens IDs as strings.
+  function zhihuTarget(card) {
+    if (!card || card.getAttribute("data-video-playable") === "false") return null;
+    const id = card.getAttribute("data-lens-id");
+    const link = zhihuVideo(card.href);
+    if (id) {
+      if (!/^\d{8,20}$/.test(id)) return null;
+      const url = "https://www.zhihu.com/video/" + id;
+      return link && link !== url ? null : url;
+    }
+    if (link) return link;
+    const links = card.querySelectorAll("a[href*='/video/'], iframe[src*='/video/']");
+    const targets = new Set(Array.from(links, el => zhihuVideo(el.href || el.src)).filter(Boolean));
+    return targets.size === 1 ? targets.values().next().value : null;
+  }
+
   function videoPage(value) {
     const url = webUrl(value);
     if (!url) return null;
+    if (zhihuHosts.has(url.hostname) || url.hostname === "v.vzuu.com") {
+      const video = zhihuVideo(value);
+      if (video) return video;
+    }
 
     if (youtubeHost.test(url.hostname)) {
       const [section, item] = url.pathname.split("/").filter(Boolean);
@@ -50,8 +82,14 @@
     return directMedia.test(url.pathname) ? url.href : null;
   }
 
-  function downloadAddress(page, source) {
+  function downloadAddress(page, source, card) {
     const pageUrl = webUrl(page);
+    if (pageUrl && zhihuHosts.has(pageUrl.hostname)) {
+      if (card) return zhihuTarget(card);
+      // A post URL selects clip one, and currentSrc can be a low-resolution preview.
+      if (/^\/(?:p|answer|question\/\d+\/answer|tardis\/(?:zm|bd)\/(?:art|ans))\/\d+\/?$/.test(pageUrl.pathname)) return null;
+      if (/^\/pin\/\d+\/?$/.test(pageUrl.pathname)) return pageUrl.origin + pageUrl.pathname;
+    }
     const known = videoPage(page);
     if (known) return known;
 
@@ -65,5 +103,12 @@
     return pageUrl.href;
   }
 
-  globalThis.SavePopMedia = Object.freeze({ webUrl, videoPage, downloadAddress });
+  function biliVideoOnlyUrl(value) {
+    const page = videoPage(value);
+    return page && /^https:\/\/www\.bilibili\.com\/video\/(?:BV[A-Za-z0-9]{10}|av\d+)(?:\?p=\d+)?$/.test(page)
+      ? page : null;
+  }
+
+  globalThis.SavePopMedia = Object.freeze({ webUrl, videoPage, downloadAddress, biliVideoOnlyUrl, zhihuCard,
+    isZhihu: host => zhihuHosts.has(host) });
 })();

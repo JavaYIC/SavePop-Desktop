@@ -1,8 +1,11 @@
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using SavePop.Core;
+using SavePop.Protocol;
 
 // Offline. Run from the repo with dotnet run --project tests/MediaChecks -- .local/app/tools/ffmpeg.exe
 var ffmpeg = args.Length == 1 ? Path.GetFullPath(args[0]) : "ffmpeg";
@@ -10,6 +13,7 @@ var sandbox = Directory.CreateTempSubdirectory("SavePop-media-");
 try
 {
     YouTubeChecks.Run(sandbox.FullName, Check);
+    PluginRules.Run(sandbox.FullName, Check);
     var setup = new ProcessStartInfo(ffmpeg)
     {
         WorkingDirectory = sandbox.FullName,
@@ -29,6 +33,13 @@ try
     Check(process.ExitCode == 0, "FFmpeg generated the two local fixtures");
     var video = File.ReadAllBytes(Path.Combine(sandbox.FullName, "video.mp4"));
     var audio = File.ReadAllBytes(Path.Combine(sandbox.FullName, "audio.mp4"));
+    var withSound = await AudioChecks.Run(sandbox.FullName, ffmpeg, Check);
+    await PostChecks.Run(sandbox.FullName, ffmpeg, video, Check);
+    await RedditChecks.Run(sandbox.FullName, ffmpeg, video, audio, Check);
+    await TikTokSoundChecks.Run(sandbox.FullName, ffmpeg, audio, withSound, Check);
+    await DouyinChecks.Run(sandbox.FullName, ffmpeg, withSound, Check);
+    await KuaishouChecks.Run(sandbox.FullName, ffmpeg, video, Check);
+    await ZhihuChecks.Run(sandbox.FullName, ffmpeg, video, Check);
     Check(video.Length >= 512 * 1024, "video is large enough for parallel ranges");
     var files = sandbox.CreateSubdirectory("files").FullName;
     string existing = Path.Combine(files, "video.mp4");
@@ -57,12 +68,47 @@ try
                 && !File.Exists(Path.Combine(files, path[1..])), "rejected " + path);
         }
         Check(limitedRequests == 2, "server rate limit stopped both segment retries and full GET fallback");
+        await AudioChecks.CheckBridge(sandbox.FullName, ffmpeg, origin + "/sound.mp4", timeout.Token, Check);
+
+        var organizer = queue.Plugins.Snapshot().Single(p => p.Plugin.Id == DownloadPlugin.OrganizerId).Plugin.Id;
+        queue.Plugins.SetEnabled(organizer, true);
+        var routed = await DownloadAsync("/organized.mp4");
+        Check(routed.Status == DownloadStatus.Completed && routed.FilePath is { } output &&
+            Path.GetDirectoryName(output) == Path.Combine(files, "127.0.0.1") &&
+            File.ReadAllBytes(output).SequenceEqual(video), "organizer routes a real MP4 without changing bytes");
+
+        var pluginFile = Path.Combine(sandbox.FullName, "local.savepop.json");
+        File.WriteAllText(pluginFile, """
+            {"schemaVersion":1,"id":"test.bridge","name":"测试","version":"1.0","hosts":["127.0.0.1"],"folder":"测试视频"}
+            """);
+        queue.Plugins.SetEnabled(queue.Plugins.Import(pluginFile).Id, true);
+        var pipeName = "savepop-plugins-" + Guid.NewGuid().ToString("N");
+        await using (var pipeServer = new PipeServer(queue, pipeName))
+        await using (var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly))
+        {
+            await client.ConnectAsync(timeout.Token);
+            var message = JsonSerializer.SerializeToUtf8Bytes(new { action = "download", url = origin + "/bridge.mp4" });
+            await BridgeFrames.WriteAsync(client, message, timeout.Token);
+            using var response = JsonDocument.Parse(await BridgeFrames.ReadAsync(client, timeout.Token)
+                ?? throw new EndOfStreamException());
+            Check(response.RootElement.GetProperty("ok").GetBoolean(), "browser bridge accepts a plugin-routed job");
+            var fromBridge = await WaitForDownload("/bridge.mp4");
+            Check(fromBridge.Status == DownloadStatus.Completed && fromBridge.FilePath is { } bridged &&
+                Path.GetDirectoryName(bridged) == Path.Combine(files, "测试视频") &&
+                File.ReadAllBytes(bridged).SequenceEqual(video), "custom plugin routes bridged MP4 with identical bytes");
+        }
 
         async Task<DownloadState> DownloadAsync(string path)
         {
             var reply = await queue.EnqueueAsync(new(origin + path), timeout.Token);
             if (!reply.Ok)
                 throw new InvalidOperationException(reply.Error);
+            return await WaitForDownload(path);
+        }
+
+        async Task<DownloadState> WaitForDownload(string path)
+        {
             while (true)
             {
                 if (server.IsCompleted)
@@ -97,8 +143,9 @@ try
             // Declare a final media box larger than the available payload.
             byte[] payload = path switch
             {
-                "/video.mp4" or "/partial.mp4" => video,
+                "/video.mp4" or "/partial.mp4" or "/organized.mp4" or "/bridge.mp4" => video,
                 "/audio.mp4" or "/limited.mp4" => audio,
+                "/sound.mp4" => withSound,
                 "/truncated.mp4" => [.. video, 0, 0, 0, 20, .. "mdat"u8.ToArray(), 1],
                 _ => throw new InvalidOperationException("Unexpected request")
             };

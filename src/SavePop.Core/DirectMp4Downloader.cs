@@ -486,11 +486,14 @@ internal static class DirectMp4Downloader
         return GetMp4FileName(stem);
     }
 
-    internal static string GetMp4FileName(string stem)
+    internal static string GetMp4FileName(string stem) => SafeFileStem(stem) + ".mp4";
+
+    internal static string SafeFileStem(string stem)
     {
         var invalid = Path.GetInvalidFileNameChars();
         stem = new string(stem.Select(ch => char.IsControl(ch) || invalid.Contains(ch) ? '_' : ch)
             .Take(112).ToArray()).Trim(' ', '.');
+        if (stem.Length > 0 && char.IsHighSurrogate(stem[^1])) stem = stem[..^1].TrimEnd(' ', '.');
         string device = stem.Split('.')[0].TrimEnd().ToUpperInvariant();
         if (device is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$" ||
             (device.Length == 4 && (device.StartsWith("COM", StringComparison.Ordinal) ||
@@ -499,7 +502,7 @@ internal static class DirectMp4Downloader
             stem = "_" + stem;
         }
 
-        return (stem.Length == 0 ? "视频" : stem) + ".mp4";
+        return stem.Length == 0 ? "视频" : stem;
     }
 
     private static DownloadException UnexpectedStatus(HttpResponseMessage response) =>
