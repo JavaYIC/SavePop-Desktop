@@ -56,6 +56,35 @@
   let state = "";
   const playerSize = new ResizeObserver(refreshSoon);
 
+  // Cross-origin players use the top-level site's preference, not their own.
+  const ancestors = location.ancestorOrigins;
+  const site = SavePopMedia.floatingSite(ancestors?.length ? ancestors[ancestors.length - 1] : location.origin);
+  let hiddenBySite = false;
+  if (site) {
+    let revision = 0;
+    const apply = hidden => {
+      hiddenBySite = hidden;
+      if (hidden) clearPointer();
+      else refreshSoon();
+    };
+    const read = () => {
+      const snapshot = ++revision;
+      hiddenBySite = null; // Avoid a flash while waiting for the saved preference.
+      chrome.storage.local.get(site.key, values => {
+        const failed = chrome.runtime.lastError;
+        if (snapshot === revision) apply(failed ? false : values[site.key] === true);
+      });
+    };
+    chrome.storage.local.onChanged.addListener(changes => {
+      if (changes[site.key]) {
+        revision++;
+        apply(changes[site.key].newValue === true);
+      }
+    });
+    addEventListener("pageshow", event => { if (event.persisted) read(); });
+    read();
+  }
+
   styles.addEventListener("load", () => {
     styled = true;
     refreshSoon();
@@ -167,9 +196,10 @@
   }
 
   function refreshSoon() {
-    if (requestedFrame) return;
+    if (hiddenBySite !== false || requestedFrame) return;
     requestedFrame = requestAnimationFrame(() => {
       requestedFrame = 0;
+      if (hiddenBySite !== false) return;
       const next = underPointer();
       if (state && next && next !== feedbackFor) {
         if (state === "pending") {
@@ -192,6 +222,7 @@
   }
 
   function trackPointer(event) {
+    if (hiddenBySite) return;
     if (!event.isTrusted || event.pointerType === "touch" || event.sourceCapabilities?.firesTouchEvents) return;
     pointer = { x: event.clientX, y: event.clientY };
     if (player || videos.length || detailPlayerSelectors()) refreshSoon();
@@ -259,7 +290,7 @@
   }
 
   button.addEventListener("click", async event => {
-    if (!event.isTrusted) return;
+    if (!event.isTrusted || hiddenBySite !== false) return;
     event.preventDefault();
     event.stopPropagation();
     if (state === "pending" || state === "success") return;
@@ -281,7 +312,12 @@
   });
 
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
-    if (sender.id !== chrome.runtime.id || message?.action !== "inspect") return false;
+    if (sender.id !== chrome.runtime.id) return false;
+    if (message?.action === "site-origin" && self === top) {
+      respond(location.origin);
+      return false;
+    }
+    if (message?.action !== "inspect") return false;
     const pinVideos = globalThis.SavePopPost?.pinVideos(location.href, document);
     let media = !pinVideos || pinVideos.includes(player) ? information(player) : null;
     if (!media && !videoIn(player)?.mediaKeys && !(zhihu && videos.length > 1)) {

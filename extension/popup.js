@@ -48,8 +48,45 @@ async function postFor(current) {
   }
 }
 
+async function setupSiteSwitch(current) {
+  let address = current?.url;
+  if (!address && typeof current?.id === "number") {
+    try {
+      address = await chrome.tabs.sendMessage(current.id, { action: "site-origin" }, { frameId: 0 });
+    } catch { return; }
+  }
+  const site = SavePopMedia.floatingSite(address);
+  if (!site) return;
+  const toggle = document.getElementById("hideFloating");
+  const error = document.getElementById("siteError");
+  document.getElementById("siteHost").textContent = site.host;
+  document.getElementById("site").hidden = false;
+  try {
+    toggle.checked = (await chrome.storage.local.get(site.key))[site.key] === true;
+  } catch {
+    error.textContent = "无法读取网站设置，请重新打开扩展。";
+    return;
+  }
+  toggle.disabled = false;
+  toggle.addEventListener("change", async () => {
+    const hide = toggle.checked;
+    toggle.disabled = true;
+    error.textContent = "";
+    try {
+      if (hide) await chrome.storage.local.set({ [site.key]: true });
+      else await chrome.storage.local.remove(site.key);
+    } catch {
+      toggle.checked = !hide;
+      error.textContent = "未能保存网站设置，请重试。";
+    } finally {
+      toggle.disabled = false;
+    }
+  });
+}
+
 async function setup() {
   [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  void setupSiteSwitch(tab);
   const media = await currentMedia();
   const post = openedPost = await postFor(tab);
   const isSoundPost = post?.site === "TikTok" && Boolean(post.id);

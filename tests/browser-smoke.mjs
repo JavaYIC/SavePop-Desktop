@@ -106,7 +106,7 @@ async function connect(endpoint) {
   };
 }
 
-async function checkAudioPopup(targets) {
+async function openPopup(targets) {
   const manifest = JSON.parse(await readFile(path.join(extension, "manifest.json"), "utf8"));
   const id = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex").slice(0, 32)
     .replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
@@ -121,7 +121,33 @@ async function checkAudioPopup(targets) {
   } finally {
     worker.close();
   }
-  const panel = await connect((await find(manifest.action.default_popup)).webSocketDebuggerUrl);
+  return connect((await find(manifest.action.default_popup)).webSocketDebuggerUrl);
+}
+
+async function toggleSite(targets, hide) {
+  const panel = await openPopup(targets);
+  try {
+    const read = async () => (await panel.send("Runtime.evaluate", { returnByValue: true, expression: `(() => {
+      const input = document.getElementById("hideFloating");
+      if (!input || input.disabled || !input.offsetWidth) return null;
+      const box = input.getBoundingClientRect();
+      return { checked: input.checked, host: document.getElementById("siteHost").textContent,
+        x: box.left + box.width / 2, y: box.top + box.height / 2 };
+    })()` })).result.value;
+    const { checked, host, x, y } = await waitFor(read, "site switch");
+    assert.equal(host, fixture.hostname);
+    assert.equal(checked, !hide);
+    for (const type of ["mousePressed", "mouseReleased"])
+      await panel.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+    await waitFor(async () => (await read())?.checked === hide, "saved site switch");
+    await panel.send("Runtime.evaluate", { expression: "setTimeout(() => window.close(), 0)" });
+  } finally {
+    panel.close();
+  }
+}
+
+async function checkAudioPopup(targets) {
+  const panel = await openPopup(targets);
   try {
     for (const format of ["mp3", "m4a", "original"]) {
       const read = async () => {
@@ -221,6 +247,27 @@ try {
   assert.equal((await evaluate(readButton)).state, "", "untrusted click ignored");
 
   if (hoverOnly) {
+    if (address === "--hover-only") {
+      await toggleSite(targets, true);
+      await hidden();
+      for (const reload of [false, true]) {
+        if (reload) {
+          await evaluate("window.beforeSiteReload = true");
+          await cdp.send("Page.reload");
+          await waitFor(() => evaluate('!window.beforeSiteReload && !!document.querySelector("[data-savepop-floating]")'),
+            "a fresh page with the content script");
+        }
+        await move(16, 16);
+        await move(player.x, player.y);
+        await delay(350);
+        assert.equal((await evaluate(readButton)).visible, false, "blocked site stays hidden on hover");
+      }
+      await toggleSite(targets, false);
+      await move(16, 16);
+      await move(player.x, player.y);
+      await waitFor(async () => (await evaluate(readButton)).visible, "restore without reloading");
+      console.log("Site switch hid the button, survived page reload and restored hover.");
+    }
     await move(16, 16);
     await hidden();
     await move(player.x, player.y);

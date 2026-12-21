@@ -40,7 +40,7 @@ class TestVideo {
   closest() { return null; }
 }
 
-function detailFixture(url, selector, videos = [], pinElements = []) {
+function detailFixture(url, selector, videos = [], pinElements = [], storage = siteStorage(), ancestors = []) {
   const listeners = {};
   let panel;
   const frames = [];
@@ -72,7 +72,8 @@ function detailFixture(url, selector, videos = [], pinElements = []) {
     sendMessage: async message => { downloads.push(message); return { ok: true }; }
   };
   vm.runInNewContext(floating, {
-    chrome: { runtime }, location: new URL(url), SavePopMedia: context.SavePopMedia, SavePopPost,
+    chrome: { runtime, storage }, location: Object.assign(new URL(url), { ancestorOrigins: ancestors }),
+    SavePopMedia: context.SavePopMedia, SavePopPost,
     top: window, self: window, document, addEventListener: listen,
     requestAnimationFrame: fn => frames.push(fn),
     getComputedStyle: () => ({ visibility: "visible", opacity: "1" }),
@@ -297,13 +298,15 @@ test("audio requires an explicit valid action, and discovery discloses only the 
   }
 });
 
-async function popupFixture(media, reply = { ok: true }, audioFormats, url = yt, tikTokSound = false, biliVideoOnly = false) {
+async function popupFixture(media, reply = { ok: true }, audioFormats, url = yt, tikTokSound = false, biliVideoOnly = false,
+    storage = siteStorage()) {
   const downloads = [];
   const native = [];
   const button = () => ({ disabled: true, addEventListener(type, fn) { this[type] = fn; }, setAttribute() {}, removeAttribute() {} });
   const choices = ["mp3", "m4a", "original"].map(format => ({ ...button(), dataset: { format }, textContent: format }));
   const elements = {
     media: {}, connection: { dataset: {} },
+    site: { hidden: true }, hideFloating: button(), siteHost: {}, siteError: {},
     download: button(), videoOnly: button(), choose: button(), sound: button(), audio: { hidden: true, querySelectorAll: () => choices }
   };
   const tab = { id: 10, url, title: "Video" };
@@ -312,7 +315,7 @@ async function popupFixture(media, reply = { ok: true }, audioFormats, url = yt,
     document: { getElementById: id => elements[id] },
     SavePopMedia: context.SavePopMedia,
     chrome: {
-      tabs: { query: async () => [tab], get: async () => tab, sendMessage: media },
+      storage, tabs: { query: async () => [tab], get: async () => tab, sendMessage: media },
       runtime: {
         async sendMessage(request) {
           if (request.action === "ping") return { ok: true, audioFormats, tikTokSound, biliVideoOnly };
@@ -443,6 +446,77 @@ test("background forwards only a valid explicit Bilibili video-only request", as
   assert.equal(calls.length, 3);
   assert.deepEqual({ ...calls[1] }, silent);
   assert.deepEqual({ ...calls[2] }, { action: "download", url: bili });
+});
+
+function siteStorage() {
+  const data = {};
+  const listeners = [];
+  function write(key, value) {
+    if (value) data[key] = value;
+    else delete data[key];
+    for (const listener of listeners) listener({ [key]: { newValue: value } });
+  }
+  return { data, local: {
+    onChanged: { addListener: fn => listeners.push(fn) },
+    get(key, cb) { return cb ? cb({ [key]: data[key] }) : Promise.resolve({ [key]: data[key] }); },
+    async set(items) { for (const [key, value] of Object.entries(items)) write(key, value); },
+    async remove(key) { write(key); }
+  } };
+}
+
+test("hide on this site updates open players, persists, and leaves popup downloads available", async () => {
+  const storage = siteStorage();
+  const open = () => popupFixture(async () => view.inspect(), { ok: true }, [], yt, false, false, storage);
+  const player = (ancestors = []) => detailFixture(yt, "#movie_player", [], [], storage, ancestors);
+  const view = player();
+  const other = player(["https://other.example"]);
+  const popup = await open();
+  assert.equal(popup.siteHost.textContent, "www.youtube.com");
+  assert.equal(popup.hideFloating.checked, false);
+  view.move(200, 100);
+  assert.equal(view.visible(), true);
+  popup.hideFloating.checked = true;
+  await popup.hideFloating.change();
+  assert.deepEqual(storage.data, { "hideFloating:www.youtube.com": true });
+  assert.equal(view.visible(), false);
+  const fresh = player();
+  fresh.move(200, 100);
+  assert.equal(fresh.visible(), false);
+  other.move(200, 100);
+  assert.equal(other.visible(), true);
+  const embedded = detailFixture(bili, ".bpx-player-video-area", [], [], storage,
+    ["https://player.example", "https://www.youtube.com"]);
+  embedded.move(200, 100);
+  assert.equal(embedded.visible(), false);
+  const again = await open();
+  assert.equal(again.hideFloating.checked, true);
+  await again.download.click({ isTrusted: true });
+  assert.equal(again.downloads[0].url, yt);
+  again.hideFloating.checked = false;
+  await again.hideFloating.change();
+  assert.deepEqual(storage.data, {});
+  view.move(200, 100);
+  assert.equal(view.visible(), true);
+  embedded.move(200, 100);
+  assert.equal(embedded.visible(), true);
+});
+
+test("site preferences discard paths and reject special pages, and a write error restores the switch", async () => {
+  const site = context.SavePopMedia.floatingSite;
+  assert.equal(site("https://WWW.Example.org.:8443/a?secret=1").key, site("http://www.example.org/b").key);
+  assert.notEqual(site("https://example.org").key, site("https://video.example.org").key);
+  assert.equal(site("edge://settings/"), null);
+  assert.equal((await popupFixture(async () => null, {}, [], "edge://settings/")).site.hidden, true);
+  const storage = siteStorage();
+  storage.local.set = async () => { throw new Error("no space"); };
+  const popup = await popupFixture(async (_, msg) => msg.action === "site-origin" ? "https://www.example.org" : null,
+    {}, [], "", false, false, storage);
+  assert.equal(popup.siteHost.textContent, "www.example.org");
+  popup.hideFloating.checked = true;
+  await popup.hideFloating.change();
+  assert.equal(popup.hideFloating.checked, false);
+  assert.equal(popup.hideFloating.disabled, false);
+  assert.match(popup.siteError.textContent, /未能保存/);
 });
 
 test("popup offers only enabled formats and retains the original one-click video action", async () => {

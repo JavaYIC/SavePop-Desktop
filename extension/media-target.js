@@ -109,6 +109,18 @@
       ? page : null;
   }
 
-  globalThis.SavePopMedia = Object.freeze({ webUrl, videoPage, downloadAddress, biliVideoOnlyUrl, zhihuCard,
+  // Match the address bar, never the video CDN. Keep sibling subdomains independent.
+  function floatingSite(address) {
+    try {
+      const url = new URL(address);
+      const host = url.hostname.replace(/\.$/, "");
+      if (host && (url.protocol === "https:" || url.protocol === "http:")) {
+        return { host, key: "hideFloating:" + host };
+      }
+    } catch { /* An internal tab or opaque origin has no site preference. */ }
+    return null;
+  }
+
+  globalThis.SavePopMedia = Object.freeze({ webUrl, videoPage, downloadAddress, biliVideoOnlyUrl, zhihuCard, floatingSite,
     isZhihu: host => zhihuHosts.has(host) });
 })();

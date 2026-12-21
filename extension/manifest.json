@@ -4,7 +4,7 @@
   "description": "一键保存 MP4，或在 SavePop 中选择帖子里的图片、GIF 和视频。",
   "version": "1.0.2",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxEn2dbcqLEiCxxow5JEp54hq+l9XMNnEgSDDBVQs4+LQqqLa/C8GfZt/R3hOw1HOusZHVfIEFNHDzNZe0zaoyZsGV5cOG1YpBI5hChULhpJiwTKDaTkxXeau5qYfvo0E+v4h/+aODgs6SD87K4575ASsioTl89FRDIXcEH9hnjkwEgc+Hj3Z4o7xUNYJW/1fgLj2DFei1JQPmr4hKD6KaH3i6HiLvQVAkRv2S5Wre3AdacrXUv2EZuZT/LNpt1s3YRpsssUtMuJtu7eRqIK97VsEHM9IR7wWFn1GFjYKGqu3Xs3cJX7B151N6TTZlhzfpUaIfV3szcTZuBjYgwrCEQIDAQAB",
-  "permissions": ["activeTab", "nativeMessaging"],
+  "permissions": ["activeTab", "nativeMessaging", "storage"],
   "background": { "service_worker": "background.js" },
   "icons": {
     "16": "icons/savepop-16.png",

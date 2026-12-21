@@ -85,3 +85,36 @@ button[hidden] { display: none; }
 #audio button[hidden] { display: none; }
 #audio button:hover:not(:disabled) { background: #edf4ff; color: #245bc5; }
 #audio button:disabled { color: #60646c; }
+
+#site { margin-top: 14px; padding-top: 12px; border-top: 1px solid #e8e8ec; }
+#site label { display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer; }
+#site span { min-width: 0; font-weight: 500; }
+#siteHost { display: block; color: #60646c; font-size: 12px; font-weight: 400; overflow-wrap: anywhere; }
+#siteError:not(:empty) { margin-top: 6px; color: #ce2c31; }
+#hideFloating {
+  appearance: none;
+  flex: none;
+  width: 34px;
+  height: 20px;
+  margin: 0;
+  padding: 3px;
+  background: #80858e;
+  border-radius: 10px;
+  cursor: pointer;
+}
+#hideFloating::before {
+  content: "";
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: white;
+}
+#hideFloating:checked { background: #245bc5; }
+#hideFloating:checked::before { transform: translateX(14px); }
+#hideFloating:focus-visible { outline: 2px solid #1c2024; outline-offset: 3px; }
+#hideFloating:disabled { opacity: .6; cursor: default; }
+@media (forced-colors: active) {
+  #hideFloating { appearance: auto; }
+  #hideFloating::before { display: none; }
+}
