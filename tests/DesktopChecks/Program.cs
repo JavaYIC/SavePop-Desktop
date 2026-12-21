@@ -157,6 +157,17 @@ internal static partial class DesktopChecks
                 Check(!list.IsVisible && !search.IsVisible && Fits(upgrade, window) && Fits(Get<ComboBox>("VideoQualityBox"), window) &&
                     Fits(Get<ComboBox>("DownloadConcurrencyBox"), window), $"settings layout {width}");
                 Render(window, Path.Combine(run, $"settings-{width}.png"));
+                if (width == 700)
+                {
+                    var pane = Get<ScrollViewer>("SettingsPane");
+                    pane.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(pane),
+                        Environment.TickCount, Key.PageDown)
+                    { RoutedEvent = Keyboard.KeyDownEvent });
+                    window.UpdateLayout();
+                    Check(pane.VerticalOffset > 0, "Page Down scrolls settings");
+                    pane.ScrollToTop();
+                    window.UpdateLayout();
+                }
                 Get<RadioButton>("PluginsSectionButton").IsChecked = true;
                 window.UpdateLayout();
                 var page = Get<PluginPage>("PluginsPane");
@@ -440,8 +451,11 @@ internal static partial class DesktopChecks
             var realized = Children(list).OfType<ListBoxItem>().Count();
             Check(list.Items.Count == 2000 && realized is > 0 and < 50,
                 $"virtualization ({realized} of 2000 rows realized, warm layout {sw.ElapsedMilliseconds} ms)");
+            var viewer = Children(list).OfType<ScrollViewer>().First();
+            CheckScrollBar(viewer);
             ((TextBox)window.FindName("SearchBox")).Text = "1999";
             window.UpdateLayout();
+            Check(viewer.ComputedVerticalScrollBarVisibility == Visibility.Collapsed, "filtering to one item hides the scroll bar");
             Check(list.Items.Count == 1 && Children(list).OfType<Button>().Any(b => b.IsVisible &&
                 AutomationProperties.GetName(b) == "在文件夹中显示" && Fits(b, window)), "long title leaves room for file action");
         }
@@ -506,6 +520,45 @@ internal static partial class DesktopChecks
             yield return child;
             foreach (var nested in Children(child)) yield return nested;
         }
+    }
+
+    private static void CheckScrollBar(ScrollViewer viewer)
+    {
+        var bar = Children(viewer).OfType<ScrollBar>().Single(s => s.Orientation == Orientation.Vertical);
+        Check(bar.IsVisible && viewer.ScrollableHeight > 0, "compact download list overflows");
+        if (SystemParameters.HighContrast)
+        {
+            Check(bar.Template != Application.Current.Resources["MistScrollBar"], "high contrast uses the system scroll bar");
+            return;
+        }
+        var track = (Track)bar.Template.FindName("PART_Track", bar);
+        var thumb = track.Thumb;
+        var line = (Border)thumb.Template.FindName("Line", thumb);
+        Check(line.Width == 4 && Math.Abs(thumb.ActualWidth - 24) < 1 &&
+            Children(bar).OfType<RepeatButton>().Count() == 2, "thin indicator, full hit area and no arrows");
+        viewer.ScrollToTop();
+        viewer.UpdateLayout();
+        var wheel = new MouseWheelEventArgs(Mouse.PrimaryDevice, Environment.TickCount, -120)
+        {
+            RoutedEvent = UIElement.MouseWheelEvent
+        };
+        viewer.RaiseEvent(wheel);
+        viewer.UpdateLayout();
+        Check(wheel.Handled && viewer.VerticalOffset > 0, "mouse wheel scrolls the download list");
+        ScrollBar.ScrollToTopCommand.Execute(null, viewer);
+        viewer.UpdateLayout();
+        Check(viewer.VerticalOffset == 0, "scroll to top command");
+        thumb.RaiseEvent(new DragStartedEventArgs(0, 0));
+        thumb.RaiseEvent(new DragDeltaEventArgs(0, track.ActualHeight));
+        thumb.RaiseEvent(new DragCompletedEventArgs(0, track.ActualHeight, false));
+        viewer.UpdateLayout();
+        Check(viewer.VerticalOffset > 0 && Math.Abs(viewer.ScrollableHeight - viewer.VerticalOffset) < 1,
+            "thumb drag reaches the bottom");
+        ScrollBar.PageUpCommand.Execute(null, track.DecreaseRepeatButton);
+        viewer.UpdateLayout();
+        Check(viewer.VerticalOffset < viewer.ScrollableHeight, "transparent page area scrolls up");
+        viewer.ScrollToTop();
+        viewer.UpdateLayout();
     }
 
     private static void Click(Button button)

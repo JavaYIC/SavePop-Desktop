@@ -243,6 +243,71 @@
                 </Setter.Value>
             </Setter>
         </Style>
+        <!-- Keep the whole lane interactive. Only the line changes width. -->
+        <ControlTemplate x:Key="MistThumb" TargetType="Thumb">
+            <Grid Background="Transparent">
+                <Border x:Name="Line" Width="4" HorizontalAlignment="Center"
+                        Background="#ACB1BA" CornerRadius="4" />
+            </Grid>
+            <ControlTemplate.Triggers>
+                <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=ScrollBar}}" Value="True">
+                    <Setter TargetName="Line" Property="Width" Value="7" />
+                    <Setter TargetName="Line" Property="Background" Value="#848B97" />
+                    <DataTrigger.EnterActions>
+                        <BeginStoryboard>
+                            <Storyboard>
+                                <DoubleAnimation Storyboard.TargetName="Line" Storyboard.TargetProperty="Width"
+                                                 From="4" To="7" Duration="0:0:0.15" DecelerationRatio="1" FillBehavior="Stop" />
+                            </Storyboard>
+                        </BeginStoryboard>
+                    </DataTrigger.EnterActions>
+                    <DataTrigger.ExitActions>
+                        <BeginStoryboard>
+                            <Storyboard>
+                                <DoubleAnimation Storyboard.TargetName="Line" Storyboard.TargetProperty="Width"
+                                                 From="7" To="4" Duration="0:0:0.15" DecelerationRatio="1" FillBehavior="Stop" />
+                            </Storyboard>
+                        </BeginStoryboard>
+                    </DataTrigger.ExitActions>
+                </DataTrigger>
+                <Trigger Property="IsDragging" Value="True">
+                    <Setter TargetName="Line" Property="Width" Value="8" />
+                    <Setter TargetName="Line" Property="Background" Value="#535D6B" />
+                </Trigger>
+            </ControlTemplate.Triggers>
+        </ControlTemplate>
+        <ControlTemplate x:Key="ScrollPageArea" TargetType="RepeatButton">
+            <Border Background="Transparent" />
+        </ControlTemplate>
+        <ControlTemplate x:Key="MistScrollBar" TargetType="ScrollBar">
+            <Grid Background="Transparent">
+                <Track x:Name="PART_Track" Orientation="Vertical" IsDirectionReversed="True" Margin="0,6">
+                    <Track.DecreaseRepeatButton>
+                        <RepeatButton Command="{x:Static ScrollBar.PageUpCommand}" Focusable="False"
+                                      Template="{StaticResource ScrollPageArea}" />
+                    </Track.DecreaseRepeatButton>
+                    <Track.Thumb>
+                        <Thumb Template="{StaticResource MistThumb}" />
+                    </Track.Thumb>
+                    <Track.IncreaseRepeatButton>
+                        <RepeatButton Command="{x:Static ScrollBar.PageDownCommand}" Focusable="False"
+                                      Template="{StaticResource ScrollPageArea}" />
+                    </Track.IncreaseRepeatButton>
+                </Track>
+            </Grid>
+        </ControlTemplate>
+        <Style TargetType="ScrollBar">
+            <Style.Triggers>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding Orientation, RelativeSource={RelativeSource Self}}" Value="Vertical" />
+                        <Condition Binding="{Binding Source={x:Static SystemParameters.HighContrast}}" Value="False" />
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Width" Value="24" />
+                    <Setter Property="Template" Value="{StaticResource MistScrollBar}" />
+                </MultiDataTrigger>
+            </Style.Triggers>
+        </Style>
         <Style x:Key="ThinProgress" TargetType="ProgressBar">
             <Setter Property="Height" Value="3" />
             <Setter Property="Background" Value="#EDF0F4" />
