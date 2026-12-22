@@ -15,6 +15,21 @@
     <Resource Include="Assets\SavePop.png" />
     <Resource Include="Assets\SavePop.ico" />
     <EmbeddedResource Include="..\..\plugins\bilibili-study.savepop.json" LogicalName="SavePop.PluginExample.json" />
+    <!-- Keep the release ZIP and the embedded bundle on the same explicit allowlist. -->
+    <EmbeddedResource Include="../../extension/manifest.json" LogicalName="SavePop.Edge/manifest.json" />
+    <EmbeddedResource Include="../../extension/NOTICE.txt" LogicalName="SavePop.Edge/NOTICE.txt" />
+    <EmbeddedResource Include="../../extension/background.js" LogicalName="SavePop.Edge/background.js" />
+    <EmbeddedResource Include="../../extension/media-target.js" LogicalName="SavePop.Edge/media-target.js" />
+    <EmbeddedResource Include="../../extension/post-page.js" LogicalName="SavePop.Edge/post-page.js" />
+    <EmbeddedResource Include="../../extension/floating.css" LogicalName="SavePop.Edge/floating.css" />
+    <EmbeddedResource Include="../../extension/floating.js" LogicalName="SavePop.Edge/floating.js" />
+    <EmbeddedResource Include="../../extension/popup.html" LogicalName="SavePop.Edge/popup.html" />
+    <EmbeddedResource Include="../../extension/popup.css" LogicalName="SavePop.Edge/popup.css" />
+    <EmbeddedResource Include="../../extension/popup.js" LogicalName="SavePop.Edge/popup.js" />
+    <EmbeddedResource Include="../../extension/icons/savepop-16.png" LogicalName="SavePop.Edge/icons/savepop-16.png" />
+    <EmbeddedResource Include="../../extension/icons/savepop-32.png" LogicalName="SavePop.Edge/icons/savepop-32.png" />
+    <EmbeddedResource Include="../../extension/icons/savepop-48.png" LogicalName="SavePop.Edge/icons/savepop-48.png" />
+    <EmbeddedResource Include="../../extension/icons/savepop-128.png" LogicalName="SavePop.Edge/icons/savepop-128.png" />
     <AssemblyMetadata Include="SavePopRepository" Value="JavaYIC/SavePop-Desktop" />
     <InternalsVisibleTo Include="DesktopChecks" />
     <None Include="..\..\scripts\apply-update.ps1" Link="apply-update.ps1"

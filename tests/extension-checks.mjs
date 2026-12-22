@@ -252,6 +252,57 @@ test("address validation matches host length after URL normalization", () => {
     "file:///movie.mp4", "https://user@example.invalid/"]) assert.equal(webUrl(address), null);
 });
 
+test("an idle Edge worker reloads once for a newer matching local bundle only", async () => {
+  const events = {};
+  const listen = name => ({ addListener(fn) { events[name] = fn; } });
+  const running = { key: "same", name: "SavePop", version: "1.0.9", manifest_version: 3 };
+  let disk = { ...running };
+  let alarm, reloads = 0, popup = false, title = "", resolveRequest;
+  const chrome = {
+    alarms: {
+      get: async () => alarm, create: async (name, options) => { alarm = { name, ...options }; },
+      onAlarm: listen("alarm")
+    },
+    action: { setTitle: async value => { title = value.title; } },
+    runtime: {
+      id: "test", getManifest: () => running, getURL: name => "chrome-extension://test/" + name,
+      onInstalled: listen("install"), onStartup: listen("start"), onMessage: listen("message"),
+      getContexts: async () => popup ? [{}] : [], reload: () => { reloads++; },
+      sendNativeMessage: async (_, msg) => msg.action === "ping" ? { ok: true, desktopVersion: "1.0.9" }
+        : new Promise(resolve => { resolveRequest = resolve; })
+    }
+  };
+  const urls = [];
+  const fetch = async (url, { cache }) => {
+    urls.push([url, cache]);
+    return { ok: true, json: async () => disk };
+  };
+  vm.runInNewContext(background, { chrome, fetch, SavePopMedia: context.SavePopMedia, importScripts() {} });
+  events.install();
+  await setImmediate();
+  assert.ok(title.includes("已与桌面端同步"));
+  assert.equal(alarm.periodInMinutes, 1);
+  const tick = async () => { events.alarm(alarm); await setImmediate(); };
+  for (const change of [{ version: "1.0.8" }, { version: "9.0-beta" },
+    { version: "1.1", key: "other" }, { version: "1.1", name: "other" }]) {
+    disk = { ...running, ...change };
+    await tick();
+  }
+  disk = { ...running, version: "1.0.10" };
+  popup = true;
+  await tick();
+  popup = false;
+  events.message({ action: "download", url: mp4 }, { id: "test" }, () => {});
+  await tick();
+  assert.equal(reloads, 0);
+  resolveRequest({ ok: true });
+  await setImmediate();
+  await tick();
+  await tick();
+  assert.equal(reloads, 1);
+  assert.ok(urls.every(([url, cache]) => url === "chrome-extension://test/manifest.json" && cache === "no-store"));
+});
+
 test("background accepts only its extension and keeps URL titles out of history", async () => {
   const calls = [];
   let receive;

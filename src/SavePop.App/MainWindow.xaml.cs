@@ -220,7 +220,7 @@ public partial class MainWindow : Window
             string version = FormatVersion(update.Version);
             string hint = hasActiveDownloads
                 ? $"当前有下载任务，完成后可升级到 {version}。"
-                : $"升级到 SavePop {version}。";
+                : $"升级到 SavePop {version}，同步更新 Edge 扩展。";
             UpdateButton.ToolTip = hint;
             AutomationProperties.SetHelpText(UpdateButton, hint);
         }
@@ -796,6 +796,21 @@ public partial class MainWindow : Window
     }
 
     private void OpenDownloads(object sender, RoutedEventArgs e) => OpenFolder(settings.Current.DownloadsDirectory);
+
+    private void OpenEdgeFolder(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var folder = EdgeBundle.DirectoryFor(AppContext.BaseDirectory);
+            if (!File.Exists(Path.Combine(folder, "manifest.json")))
+                EdgeBundle.Apply(AppContext.BaseDirectory, static () => { });
+            OpenFolder(folder);
+        }
+        catch (Exception ex) when (IsUpdateError(ex) || ex is FormatException or KeyNotFoundException)
+        {
+            ShowOpenError("无法准备 Edge 扩展目录，请检查目录内容和写入权限。");
+        }
+    }
 
     private void ShowFile(object sender, RoutedEventArgs e)
     {

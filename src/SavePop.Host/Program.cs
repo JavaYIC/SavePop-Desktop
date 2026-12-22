@@ -66,7 +66,11 @@ internal static class Program
         if (request?.Action == "ping")
         {
             if (!File.Exists(AppPath)) return new Reply(false, "找不到 SavePop 桌面端，请检查安装目录。");
-            if (BridgeFrames.ReadSource(request.Url) is not { } origin) return new Reply(true);
+            if (BridgeFrames.ReadSource(request.Url) is not { } origin)
+            {
+                var version = typeof(Program).Assembly.GetName().Version!;
+                return new Reply(true, DesktopVersion: version.ToString(version.Build > 0 ? 3 : 2));
+            }
             // A popup may query available actions without starting the app or migrating a profile.
             string workspace = SavePopStorage.DataDirectory(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
@@ -140,5 +144,6 @@ internal static class Program
     private sealed record Reply(bool Ok, string? Error = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? AudioFormats = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool TikTokSound = false,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool BiliVideoOnly = false);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool BiliVideoOnly = false,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DesktopVersion = null);
 }

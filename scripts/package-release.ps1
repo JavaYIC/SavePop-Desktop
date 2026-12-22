@@ -100,9 +100,17 @@ function Copy-SavePopExtension([string]$Destination) {
         }
     }
     $null = New-Item -ItemType Directory -Path (Join-Path $Destination 'icons')
-    $edgeFiles = 'manifest.json', 'NOTICE.txt', 'background.js', 'media-target.js', 'post-page.js', 'floating.css', 'floating.js',
-        'popup.html', 'popup.css', 'popup.js', 'icons/savepop-16.png', 'icons/savepop-32.png',
-        'icons/savepop-48.png', 'icons/savepop-128.png'
+    # Both forms of distribution must use the same explicit file list.
+    [xml]$project = [IO.File]::ReadAllText((Join-Path $projectDirectory 'src/SavePop.App/SavePop.App.csproj'))
+    $edgeFiles = @($project.SelectNodes("//EmbeddedResource[starts-with(@LogicalName,'SavePop.Edge/')]") |
+        ForEach-Object {
+            $name = $_.LogicalName.Substring('SavePop.Edge/'.Length)
+            if ($name -cnotmatch '^(icons/)?[a-zA-Z0-9_-]+\.[a-z]+$' -or $_.Include -cne "../../extension/$name") {
+                throw "Invalid embedded extension resource: $name"
+            }
+            $name
+        })
+    if ($edgeFiles.Count -lt 1) { throw 'Missing embedded extension resources.' }
     foreach ($name in $edgeFiles) {
         $source = Join-Path $root $name
         $item = Get-Item -LiteralPath $source -Force

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,7 +11,8 @@ import { fileURLToPath } from "node:url";
 // Usage: node tests/browser-smoke.mjs [--hover-only | loopback fixture URL] [browser executable] [--audio]
 const audio = process.argv.includes("--audio");
 const [address, browserPath] = process.argv.slice(2).filter(arg => arg !== "--audio");
-const hoverOnly = address === "--hover-only";
+const reloadCheck = address === "--reload";
+const hoverOnly = address === "--hover-only" || reloadCheck;
 if (audio) assert.ok(address && !hoverOnly && process.env.SAVEPOP_DATA_DIR && process.env.SAVEPOP_DOWNLOADS_DIR,
   "Run the popup check with an isolated test desktop, profile and local fixture");
 const server = hoverOnly && createServer((_, response) => {
@@ -29,9 +30,17 @@ const executable = browserPath || path.join(
   process.env["ProgramFiles(x86)"] || "C:/Program Files (x86)",
   "Microsoft/Edge/Application/msedge.exe"
 );
-const extension = fileURLToPath(new URL("../extension", import.meta.url));
+const sourceExtension = fileURLToPath(new URL("../extension", import.meta.url));
 const temp = path.resolve(tmpdir());
 const profile = await mkdtemp(path.join(temp, "savepop-browser-test-"));
+const extension = reloadCheck ? path.join(profile, "test-extension") : sourceExtension;
+if (reloadCheck) {
+  await cp(sourceExtension, extension, { recursive: true });
+  const file = path.join(extension, "floating.js");
+  const script = await readFile(file, "utf8");
+  await writeFile(file, script.replace('panel.dataset.savepopFloating = "";',
+    'panel.dataset.savepopFloating = chrome.runtime.getManifest().version;'));
+}
 const browser = spawn(executable, [
   // Keep the headless process attached so cleanup also works when Edge has a launcher.
   ...(path.basename(executable).toLowerCase() === "msedge.exe" ? ["--edge-skip-compat-layer-relaunch"] : []),
@@ -279,6 +288,29 @@ try {
     await evaluate("document.querySelector('video').remove()");
     await hidden();
     console.log(`Hover, glass animation, exit, scroll and removal passed (${path.basename(executable)}).`);
+    if (reloadCheck) {
+      const json = path.join(extension, "manifest.json");
+      const manifest = JSON.parse(await readFile(json, "utf8"));
+      const version = 'document.querySelector("[data-savepop-floating]")?.dataset.savepopFloating';
+      assert.equal(await evaluate(version), manifest.version);
+      const parts = manifest.version.split(".").map(Number);
+      parts[2] = (parts[2] || 0) + 1;
+      manifest.version = parts.join(".");
+      await writeFile(json + ".new", JSON.stringify(manifest));
+      await rename(json + ".new", json);
+      // Reload only the synthetic webpage to observe the running script version.
+      // The extension must wake itself from an idle service worker and reload.
+      await waitFor(async () => {
+        await delay(3000);
+        await cdp.send("Page.reload");
+        await delay(400);
+        return (await evaluate(version)) === manifest.version;
+      }, "the real Edge alarm and extension self-reload", 95000);
+      await move(16, 16);
+      await move(player.x, player.y);
+      await waitFor(async () => (await evaluate(readButton)).visible, "hover after upgrade");
+      console.log("Edge automatically activated " + manifest.version + " and hover still works.");
+    }
   } else {
     const click = { x, y, button: "left", clickCount: 1 };
     await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", ...click });

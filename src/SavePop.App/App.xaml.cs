@@ -57,7 +57,11 @@ public partial class App : Application
             window.Closed += OnWindowClosed;
             window.Show();
             pipe = new PipeServer(queue, Protocol.BridgeFrames.PipeName, window.OpenPostFromEdgeAsync);
-            ReportUpdateStartup();
+            if (!ReportUpdateStartup())
+            {
+                // Exit promptly so the waiting updater can roll the desktop back.
+                CloseApplication();
+            }
         }
         catch (Exception ex)
         {
@@ -66,12 +70,12 @@ public partial class App : Application
         }
     }
 
-    private static void ReportUpdateStartup()
+    private static bool ReportUpdateStartup()
     {
         const string variable = "SAVEPOP_UPDATE_READY_FILE";
         string? marker = Environment.GetEnvironmentVariable(variable);
         if (string.IsNullOrEmpty(marker))
-            return;
+            return true;
         Environment.SetEnvironmentVariable(variable, null);
         try
         {
@@ -84,20 +88,26 @@ public partial class App : Application
                     Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath())),
                     StringComparison.OrdinalIgnoreCase))
             {
-                return;
+                return true;
             }
 
-            string temporary = path + ".tmp";
-            using (var status = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            using (var writer = new StreamWriter(status))
+            EdgeBundle.Apply(AppContext.BaseDirectory, () =>
             {
-                writer.Write(typeof(App).Assembly.GetName().Version);
-            }
-            File.Move(temporary, path);
+                string temporary = path + ".tmp";
+                using (var status = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(status))
+                    writer.Write(typeof(App).Assembly.GetName().Version);
+                File.Move(temporary, path);
+            });
+            return true;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
-            or NotSupportedException)
-        { }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException or System.Text.Json.JsonException
+            or KeyNotFoundException or FormatException or InvalidOperationException)
+        {
+            System.Diagnostics.Trace.TraceError("SavePop Edge update: {0}", error.Message);
+            return false;
+        }
     }
 
     private static string DownloadsFolder()

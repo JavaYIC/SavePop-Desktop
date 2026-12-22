@@ -451,6 +451,18 @@
                                            Foreground="{StaticResource Muted}" FontSize="13" TextWrapping="Wrap"
                                            VerticalAlignment="Center" Margin="10,0,0,0" AutomationProperties.LiveSetting="Polite" />
                             </Grid>
+                            <Grid Margin="0,14,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Button x:Name="EdgeDirectoryButton" Style="{StaticResource ActionButton}"
+                                        Content="打开扩展目录" Click="OpenEdgeFolder"
+                                        Background="{StaticResource Tint}" Foreground="{StaticResource Accent}" />
+                                <TextBlock Grid.Column="1" Text="在 Edge 加载此目录一次，之后扩展随桌面端升级。"
+                                           Foreground="{StaticResource Muted}" FontSize="13" TextWrapping="Wrap"
+                                           VerticalAlignment="Center" Margin="10,0,0,0" />
+                            </Grid>
                         </StackPanel>
                     </Border>
                 </StackPanel>

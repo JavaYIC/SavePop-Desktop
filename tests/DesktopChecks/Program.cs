@@ -42,6 +42,7 @@ internal static partial class DesktopChecks
         var run = Directory.CreateDirectory(Path.Combine(root, $"desktop-{Guid.NewGuid():N}")).FullName;
         Console.WriteLine(run);
         var app = CreateTestApplication();
+        CheckEdgeUpdates(run);
         // The harness pumps the dispatcher manually instead of entering Application.Run.
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(app.Dispatcher));
         string media = Path.Combine(run, "media");
