@@ -36,6 +36,8 @@ public partial class MainWindow : Window
     };
     private readonly Version installedVersion;
     private string section = "Active";
+    private int failedCount;
+    private int canceledCount;
     private string search = "";
     private readonly DispatcherTimer feedbackTimer = new() { Interval = TimeSpan.FromSeconds(3) };
     private int refreshScheduled;
@@ -99,10 +101,13 @@ public partial class MainWindow : Window
         bool countsChanged = snapshot.Count != rows.Count;
         int active = 0;
         int completed = 0;
+        failedCount = canceledCount = 0;
         foreach (var item in snapshot)
         {
             if (DownloadRow.IsWaitingOrRunning(item.Status)) active++;
             if (item.Status == DownloadStatus.Completed) completed++;
+            if (item.Status == DownloadStatus.Failed) failedCount++;
+            if (item.Status == DownloadStatus.Canceled) canceledCount++;
             if (byId.TryGetValue(item.Id, out var row))
             {
                 bool refilter = search.Length > 0 && item.Title != row.Title;
@@ -133,9 +138,8 @@ public partial class MainWindow : Window
             view.Refresh();
         }
 
-        if (refreshOrder || countsChanged || AllCount.Text.Length == 0)
+        if (refreshOrder || countsChanged || ActiveCount.Text.Length == 0)
         {
-            AllCount.Text = rows.Count.ToString();
             ActiveCount.Text = active.ToString();
             CompletedCount.Text = completed.ToString();
             UpdateSection();
@@ -302,11 +306,12 @@ public partial class MainWindow : Window
 
     private void SelectSection(object sender, RoutedEventArgs e)
     {
-        if (sender is not RadioButton { Tag: string selected })
-        {
-            return;
-        }
+        if (sender is RadioButton { Tag: string selected })
+            NavigateTo(selected);
+    }
 
+    private void NavigateTo(string selected)
+    {
         section = selected;
         HideFeedback();
         view.Refresh();
@@ -318,7 +323,8 @@ public partial class MainWindow : Window
     {
         "Active" => row.IsActive,
         "Completed" => row.Status == DownloadStatus.Completed,
-        _ => true
+        "Stopped" => row.Status is DownloadStatus.Failed or DownloadStatus.Canceled,
+        _ => false
     };
 
     private void UpdateSection()
@@ -337,9 +343,9 @@ public partial class MainWindow : Window
 
         var (title, emptyTitle) = section switch
         {
-            "Active" => ("进行中", "当前没有进行中的下载"),
             "Completed" => ("已完成", "还没有已完成的下载"),
-            _ => ("全部下载", "还没有下载")
+            "Stopped" => ("失败与取消", "没有失败或取消的下载"),
+            _ => ("进行中", "当前没有进行中的下载")
         };
         int count = DownloadList.Items.Count;
         SectionTitle.Text = title;
@@ -347,21 +353,38 @@ public partial class MainWindow : Window
         EmptyState.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed;
         EmptyTitle.Text = search.Length > 0 ? "没有匹配的下载" : emptyTitle;
         EmptyHint.Text = search.Length > 0 ? "试试其他关键词，或按 Esc 清除搜索。" : "在 Edge 视频上点击「下载」，或在上方粘贴链接。";
-        EmptyHint.Visibility = section != "Completed" || search.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-        int failed = section == "Active" && count == 0 && search.Length == 0
-            ? rows.Count(row => row.HasError) : 0;
-        ShowFailedButton.Visibility = failed > 0 ? Visibility.Visible : Visibility.Collapsed;
-        if (failed > 0) ShowFailedButton.Content = $"查看失败记录（{failed}）";
+        EmptyHint.Visibility = section == "Active" || search.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        Grid.SetRow(DownloadFooter, count == 0 ? 1 : 2);
+        DownloadFooter.Margin = count == 0 ? new Thickness(0, 0, 0, 24) : default;
+        bool history = section == "Stopped";
+        int stopped = failedCount + canceledCount;
+        HistoryButton.Visibility = history || (section == "Active" && search.Length == 0 && stopped > 0)
+            ? Visibility.Visible : Visibility.Collapsed;
+        string kind = failedCount == 0 ? "取消" : canceledCount == 0 ? "失败" : "失败和取消";
+        HistoryButton.Content = history ? "返回进行中" : $"查看{kind}记录（{stopped}）";
     }
 
-    private void ShowFailed(object sender, RoutedEventArgs e)
+    private void ToggleStoppedHistory(object sender, RoutedEventArgs e)
     {
-        AllSection.IsChecked = true;
-        var failed = DownloadList.Items.OfType<DownloadRow>().FirstOrDefault(row => row.HasError);
-        if (failed is null) return;
-        DownloadList.SelectedItem = failed;
-        DownloadList.ScrollIntoView(failed);
+        if (section == "Stopped")
+        {
+            ShowActiveDownloads();
+            ActiveSection.Focus();
+            return;
+        }
+        ActiveSection.IsChecked = false;
+        NavigateTo("Stopped");
+        if (DownloadList.Items.Count == 0) return;
+        var selected = DownloadList.Items.OfType<DownloadRow>().FirstOrDefault(row => row.HasError) ?? DownloadList.Items[0];
+        DownloadList.SelectedItem = selected;
+        DownloadList.ScrollIntoView(selected);
         DownloadList.Focus();
+    }
+
+    private void ShowActiveDownloads()
+    {
+        SearchBox.Clear();
+        ActiveSection.IsChecked = true;
     }
 
     private void AdjustLayout(object sender, SizeChangedEventArgs e)
@@ -392,16 +415,17 @@ public partial class MainWindow : Window
 
     private void HandleWindowKey(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Escape && DownloadPane.IsVisible && SearchBox.Text.Length > 0 &&
+        if (e.Key == Key.Escape && DownloadPane.IsVisible && (SearchBox.Text.Length > 0 || section == "Stopped") &&
             Keyboard.Modifiers == ModifierKeys.None)
         {
-            SearchBox.Clear();
+            if (SearchBox.Text.Length > 0) SearchBox.Clear();
+            else ToggleStoppedHistory(sender, e);
             e.Handled = true;
             return;
         }
         if (Keyboard.Modifiers == ModifierKeys.Control && e.Key is Key.L or Key.F)
         {
-            if (!DownloadPane.IsVisible) AllSection.IsChecked = true;
+            if (!DownloadPane.IsVisible) ActiveSection.IsChecked = true;
             var field = e.Key == Key.F ? SearchBox : UrlBox;
             field.Focus();
             field.SelectAll();
@@ -415,7 +439,7 @@ public partial class MainWindow : Window
         }
 
         if (!DownloadPane.IsVisible)
-            AllSection.IsChecked = true;
+            ActiveSection.IsChecked = true;
 
         UrlBox.Focus();
         UrlBox.SelectAll();
@@ -476,8 +500,7 @@ public partial class MainWindow : Window
             postPicker = null;
             if (picker.Added == 0 || windowClosed) return;
             if (typedAddress is not null && UrlBox.Text.Trim() == typedAddress) UrlBox.Clear();
-            if (!DownloadPane.IsVisible || section == "Completed") AllSection.IsChecked = true;
-            SearchBox.Clear();
+            ShowActiveDownloads();
             ShowDownloadFeedback($"已加入 {picker.Added} 项下载。", false);
         };
         picker.Show();
@@ -590,11 +613,7 @@ public partial class MainWindow : Window
         {
             var result = await queue.ExtractAudioAsync(videoId, format, windowLifetime.Token);
             if (windowClosed) return;
-            if (result.Ok)
-            {
-                SearchBox.Clear();
-                if (section == "Completed") AllSection.IsChecked = true;
-            }
+            if (result.Ok && DownloadPane.IsVisible) ShowActiveDownloads();
             ShowDownloadFeedback(result.Ok ? $"已加入{DownloadRow.AudioLabel(format)}提取任务。" :
                 result.Error ?? "无法提取音频。", !result.Ok);
         }
@@ -627,9 +646,7 @@ public partial class MainWindow : Window
             {
                 if (UrlBox.Text.Trim() == address)
                     UrlBox.Clear();
-                SearchBox.Clear();
-                if (section == "Completed")
-                    AllSection.IsChecked = true;
+                if (DownloadPane.IsVisible) ShowActiveDownloads();
             }
             if (result.Ok ? UrlBox.Text.Length == 0 : UrlBox.Text.Trim() == address)
                 ShowDownloadFeedback(result.Ok ? (videoOnly ? "已加入仅视频下载任务，不含音轨。" :
@@ -722,7 +739,10 @@ public partial class MainWindow : Window
                 return;
 
             if (result.Ok)
+            {
+                if (section == "Stopped") ShowActiveDownloads();
                 DownloadFeedback.Visibility = Visibility.Collapsed;
+            }
             else
                 ShowDownloadFeedback(result.Error ?? "无法重试此下载。", isError: true);
         }

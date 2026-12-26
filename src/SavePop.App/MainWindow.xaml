@@ -107,18 +107,6 @@
                                    Foreground="{StaticResource Ink}" FontSize="22" FontWeight="SemiBold"
                                    Margin="6,0,0,1" VerticalAlignment="Center" />
                     </StackPanel>
-                    <RadioButton Style="{StaticResource SectionButton}" GroupName="Downloads" Tag="All"
-                                 AutomationProperties.Name="全部下载" Checked="SelectSection" x:Name="AllSection">
-                        <DockPanel>
-                            <TextBlock DockPanel.Dock="Right" x:Name="AllCount" VerticalAlignment="Center"
-                                       FontFamily="Segoe UI" FontSize="12" Foreground="{StaticResource Muted}" />
-                            <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
-                                  StrokeThickness="1.35" StrokeLineJoin="Round"
-                                  Data="M 2,4.5 L 14,4.5 L 15,14 L 1,14 Z M 2,4.5 L 4,2 L 12,2 L 14,4.5 M 5,8 L 11,8"
-                                  Width="16" Height="16" Stretch="Uniform" Margin="0,0,9,0" VerticalAlignment="Center" />
-                            <TextBlock Text="全部下载" VerticalAlignment="Center" />
-                        </DockPanel>
-                    </RadioButton>
                     <RadioButton Style="{StaticResource SectionButton}" GroupName="Downloads" Tag="Active" x:Name="ActiveSection"
                                  AutomationProperties.Name="进行中" Checked="SelectSection">
                         <DockPanel>
@@ -229,6 +217,7 @@
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
                 <StackPanel Margin="0,0,0,16">
                     <Grid>
@@ -389,21 +378,23 @@
                     </ListBox.ItemTemplate>
                 </ListBox>
 
-                <StackPanel x:Name="EmptyState" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,0,0,24">
-                    <Border Width="57" Height="57" Background="{StaticResource Tint}" CornerRadius="15" HorizontalAlignment="Center">
-                        <Path Stroke="{StaticResource Accent}" StrokeThickness="1.65" StrokeLineJoin="Round"
-                              StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                              Data="M 12,2 L 12,14 M 7,9.4 L 12,14.4 L 17,9.4 M 3,15 L 3,20.8 L 21,20.8 L 21,15"
-                              HorizontalAlignment="Center" VerticalAlignment="Center" />
-                    </Border>
-                    <TextBlock x:Name="EmptyTitle" Text="还没有下载" Margin="0,15,0,0" TextAlignment="Center"
-                               FontSize="15" FontWeight="SemiBold" />
-                    <TextBlock x:Name="EmptyHint" Text="在 Edge 视频上点击「下载」，或在上方粘贴链接。"
-                               TextAlignment="Center" Foreground="{StaticResource Muted}" FontSize="13" Margin="0,7,0,0"
-                               TextWrapping="Wrap" MaxWidth="300" />
-                    <Button x:Name="ShowFailedButton" Style="{StaticResource QuietButton}" Margin="0,9,0,0"
+                <StackPanel x:Name="DownloadFooter" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <StackPanel x:Name="EmptyState">
+                        <Border Width="57" Height="57" Background="{StaticResource Tint}" CornerRadius="15" HorizontalAlignment="Center">
+                            <Path Stroke="{StaticResource Accent}" StrokeThickness="1.65" StrokeLineJoin="Round"
+                                  StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  Data="M 12,2 L 12,14 M 7,9.4 L 12,14.4 L 17,9.4 M 3,15 L 3,20.8 L 21,20.8 L 21,15"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <TextBlock x:Name="EmptyTitle" Text="还没有下载" Margin="0,15,0,0" TextAlignment="Center"
+                                   FontSize="15" FontWeight="SemiBold" />
+                        <TextBlock x:Name="EmptyHint" Text="在 Edge 视频上点击「下载」，或在上方粘贴链接。"
+                                   TextAlignment="Center" Foreground="{StaticResource Muted}" FontSize="13" Margin="0,7,0,0"
+                                   TextWrapping="Wrap" MaxWidth="300" />
+                    </StackPanel>
+                    <Button x:Name="HistoryButton" Style="{StaticResource QuietButton}" Margin="0,9,0,0"
                             HorizontalAlignment="Center" Foreground="{StaticResource Accent}" Visibility="Collapsed"
-                            Click="ShowFailed" ToolTip="在全部下载中定位最近的失败任务" />
+                            Click="ToggleStoppedHistory" />
                 </StackPanel>
             </Grid>
 

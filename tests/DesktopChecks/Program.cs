@@ -91,7 +91,7 @@ internal static partial class DesktopChecks
         var upgrade = Get<Button>("UpdateButton");
         var feedback = Get<TextBlock>("DownloadFeedback");
         var settings = Get<RadioButton>("SettingsSectionButton");
-        var all = Get<RadioButton>("AllSection");
+        var completedTab = Get<RadioButton>("CompletedSection");
         Button ActionFor(Guid id, string label)
         {
             var row = list.Items.Cast<DownloadRow>().Single(r => r.Id == id);
@@ -105,21 +105,31 @@ internal static partial class DesktopChecks
             window.Show();
             Wait(() => window.IsLoaded, "window initialized");
             var activeTab = Get<RadioButton>("ActiveSection");
-            var showFailed = Get<Button>("ShowFailedButton");
+            var history = Get<Button>("HistoryButton");
+            Check(Children(window).OfType<RadioButton>().Where(tab => tab.GroupName == "Downloads")
+                .Select(tab => AutomationProperties.GetName(tab)).SequenceEqual(new[] { "进行中", "已完成", "插件", "设置" }),
+                "sidebar contains only active, completed, plugins and settings");
             Check(activeTab.IsChecked == true && Get<TextBlock>("SectionTitle").Text == "进行中" &&
-                list.Items.Count == 0 && Get<TextBlock>("EmptyHint").IsVisible && showFailed.IsVisible &&
-                Get<TextBlock>("AllCount").Text == "3", "startup defaults to active with a route to failed history");
+                list.Items.Count == 0 && Get<TextBlock>("EmptyHint").IsVisible && history.IsVisible &&
+                window.ActiveCount.Text == "0" && window.CompletedCount.Text == "2" &&
+                history.Content.Equals("查看失败记录（1）"), "startup defaults to active with a route to failed history");
             search.Text = "missing";
-            Check(!showFailed.IsVisible, "empty search does not offer unrelated failures");
+            Check(!history.IsVisible, "empty search does not offer unrelated failures");
             search.Clear();
-            Click(showFailed);
-            Check(all.IsChecked == true && list.Items.Count == 3 && list.SelectedItem is DownloadRow selected &&
-                selected.Id == failed.Id, "failure link reveals and selects the failed download");
+            Click(history);
+            Check(window.SectionTitle.Text == "失败与取消" && list.Items.Count == 1 && list.SelectedItem is DownloadRow selected &&
+                selected.Id == failed.Id && history.Content.Equals("返回进行中"), "failure link reveals and selects only stopped downloads");
+            Check(ActionFor(failed.Id, "重试下载").IsVisible && !ActionFor(failed.Id, extract).IsVisible,
+                "recoverable failure offers retry but no local audio");
+            const string signInAction = "使用 YouTube 登录文件重试";
+            Check(!ActionFor(failed.Id, signInAction).IsVisible, "ordinary failure hides YouTube sign-in");
+            Click(history);
+            Check(activeTab.IsChecked == true && list.Items.Count == 0, "history link returns to active");
+            completedTab.IsChecked = true;
             var patch = CheckReleaseSelection(window, upgrade);
             Check(((DownloadRow)list.Items[0]).Id == first.Id, "newest completion first");
             Check(ActionFor(first.Id, "在文件夹中显示").IsVisible, "completed file action");
-            Check(ActionFor(first.Id, extract).IsVisible && !ActionFor(failed.Id, extract).IsVisible,
-                "local audio only offered on completed videos");
+            Check(ActionFor(first.Id, extract).IsVisible, "local audio offered on completed videos");
             var silentRow = new DownloadRow(first with { Preferences = new DownloadPreferences(media) { VideoOnly = true } }, queue.Plugins);
             Check(!silentRow.CanExtractAudio && silentRow.Summary.Contains("仅视频") && silentRow.Matches("仅视频"),
                 "silent job labelled, searchable and cannot offer audio extraction");
@@ -135,14 +145,14 @@ internal static partial class DesktopChecks
                 fileRow.Summary.Contains("请回原页"), "file renewal keeps the progress bar and the manual hint visible");
             fileRow.Update(renewing with { Percent = null, Detail = null });
             Check(!fileRow.HasProgress && fileRow.StatusLabel == "正在连接", "first file connection has no false progress");
-            Check(ActionFor(failed.Id, "重试下载").IsVisible, "recoverable failure action");
-            const string signInAction = "使用 YouTube 登录文件重试";
-            Check(!ActionFor(failed.Id, signInAction).IsVisible, "ordinary failure hides YouTube sign-in");
             foreach (var (width, height) in new[] { (700, 460), (1024, 670), (1440, 900) })
             {
                 window.Width = width;
                 window.Height = height;
                 window.UpdateLayout();
+                Check(Fits(activeTab, window) && Fits(completedTab, window) &&
+                    activeTab.TranslatePoint(new Point(0, activeTab.ActualHeight), window).Y <=
+                    completedTab.TranslatePoint(new Point(), window).Y, $"sidebar navigation fits at {width}");
                 var removeButton = ActionFor(first.Id, "删除下载记录");
                 var showFileButton = ActionFor(first.Id, "在文件夹中显示");
                 Check(Fits(removeButton, window) && removeButton.ActualWidth >= 30 &&
@@ -222,7 +232,10 @@ internal static partial class DesktopChecks
                     settings.TranslatePoint(new Point(0, settings.ActualHeight), window).Y,
                     $"plugin layout and switch at {width}x{height}");
                 window.SetAvailableUpdate(null);
-                all.IsChecked = true;
+                activeTab.IsChecked = true;
+                window.UpdateLayout();
+                Check(Fits(history, window), $"history shortcut fits at {width}");
+                completedTab.IsChecked = true;
             }
             // Exercise the same recycled template without opening a file picker or reading a session.
             var previousSize = new Size(window.Width, window.Height);
@@ -232,7 +245,8 @@ internal static partial class DesktopChecks
             window.UpdateLayout();
             Get<RadioButton>("PluginsSectionButton").IsChecked = true;
             CheckPluginPage(window, queue, run);
-            all.IsChecked = true;
+            activeTab.IsChecked = true;
+            Click(history);
             window.UpdateLayout();
             var retryRow = list.Items.Cast<DownloadRow>().Single(row => row.Id == failed.Id);
             var signIn = failed with
@@ -292,7 +306,7 @@ internal static partial class DesktopChecks
             capture.IsChecked = true;
             Check(FileCaptureRules.Read(run) == savedRules && store.Current.MaximumConcurrentDownloads == 2 &&
                 store.Current.MaximumVideoHeight == 720, "file settings and media preferences are independent");
-            Get<RadioButton>("CompletedSection").IsChecked = true;
+            completedTab.IsChecked = true;
             Check(list.Items.Count == 2, "completed filter");
             search.Text = "TOKYO";
             Check(list.Items.Count == 1 && ((DownloadRow)list.Items[0]).Id == second.Id, "case-insensitive title search");
@@ -302,7 +316,7 @@ internal static partial class DesktopChecks
             Check(!list.IsVisible && Get<StackPanel>("EmptyState").IsVisible, "empty search");
             Click(Get<Button>("ClearSearchButton"));
             Check(list.Items.Count == 2, "clear search");
-            Get<RadioButton>("ActiveSection").IsChecked = true;
+            activeTab.IsChecked = true;
             Check(list.Items.Count == 0 && !list.IsVisible, "empty active section");
             Render(window, Path.Combine(run, "empty.png"));
             url.Text = "file:///test.mp4";
@@ -312,11 +326,17 @@ internal static partial class DesktopChecks
             Click(add);
             Check(feedback.IsVisible && queue.Snapshot().Count == 3, "invalid URL shown without enqueue");
             window.SetAvailableUpdate(patch);
+            completedTab.IsChecked = true;
+            search.Text = "TOKYO";
             url.Text = $"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/waiting.mp4";
             url.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(url)!, 0, Key.Enter)
             { RoutedEvent = Keyboard.PreviewKeyDownEvent });
-            Wait(() => add.IsEnabled && list.Items.Count == 1 && url.Text == "", "Enter adds a job");
-            Check(activeTab.IsChecked == true && !showFailed.IsVisible, "new job stays in the active view");
+            Wait(() => add.IsEnabled && activeTab.IsChecked == true && search.Text.Length == 0 &&
+                list.Items.Count == 1 && url.Text == "", "Enter from a completed search shows the new job in active");
+            window.UpdateLayout();
+            Check(activeTab.IsChecked == true && Fits(history, window) &&
+                list.TranslatePoint(new Point(0, list.ActualHeight), window).Y <= history.TranslatePoint(new Point(), window).Y,
+                "new job stays in active and the history link never covers the list");
             Check(upgrade.IsVisible && !upgrade.IsEnabled, "running download disables restart");
             var active = (DownloadRow)list.Items[0];
             Check(queue.Snapshot().Single(item => item.Id == active.Id).Preferences?.AudioFormat is null,
@@ -324,9 +344,13 @@ internal static partial class DesktopChecks
             Click(ActionFor(active.Id, "取消下载"));
             Wait(() => list.Items.Count == 0, "cancel removes job from active view");
             Check(upgrade.IsVisible && upgrade.IsEnabled, "empty queue re-enables restart");
-            all.IsChecked = true;
+            Check(history.Content.Equals("查看失败和取消记录（2）"), "canceled jobs are reachable alongside failures");
+            Click(history);
+            Check(list.Items.Count == 2 && list.SelectedItem is DownloadRow recentFailure && recentFailure.Id == failed.Id,
+                "newer cancellation does not hide the latest failure");
             Click(ActionFor(active.Id, "重试下载"));
-            Wait(() => active.IsActive && list.Items.Count == 4, "retry same ID");
+            Wait(() => active.IsActive && activeTab.IsChecked == true && list.Items.Count == 1 &&
+                ((DownloadRow)list.Items[0]).Id == active.Id && queue.Snapshot().Count == 4, "retry same ID in active");
             Click(ActionFor(active.Id, "取消下载"));
             Wait(() => active.Status == DownloadStatus.Canceled, "cancel retry");
             void ChooseAudio(Button button, string format)
@@ -341,7 +365,7 @@ internal static partial class DesktopChecks
             }
             url.Text = active.Source!.AbsoluteUri;
             ChooseAudio(audio, "mp3");
-            Wait(() => add.IsEnabled && list.Items.Count == 5 && url.Text == "", "URL audio enqueued");
+            Wait(() => add.IsEnabled && list.Items.Count == 1 && queue.Snapshot().Count == 5 && url.Text == "", "URL audio enqueued");
             var pendingAudio = queue.Snapshot().Single(item => item.Preferences?.AudioFormat == "mp3");
             Click(ActionFor(pendingAudio.Id, "取消下载"));
             Wait(() => queue.Snapshot().Single(item => item.Id == pendingAudio.Id).Status == DownloadStatus.Canceled,
@@ -356,8 +380,12 @@ internal static partial class DesktopChecks
             };
             using var fixtureProcess = Process.Start(fixture)!;
             Check(fixtureProcess.WaitForExit(8000) && fixtureProcess.ExitCode == 0, "local video fixture created");
+            completedTab.IsChecked = true;
             url.Text = "https://example.invalid/keep-typed-text";
             ChooseAudio(ActionFor(first.Id, extract), "original");
+            Wait(() => activeTab.IsChecked == true && queue.Snapshot().Any(item => item.Status == DownloadStatus.Completed &&
+                item.Preferences?.AudioFormat == "original"), "local extraction opens active and finishes");
+            completedTab.IsChecked = true;
             Wait(() => list.Items.Cast<DownloadRow>().Any(item => item.CanShowFile &&
                 item.Summary.Contains("原始音轨")), "WPF extracts local audio through the queue");
             var localAudio = list.Items.Cast<DownloadRow>().Single(item => item.Summary.Contains("原始音轨"));
@@ -375,14 +403,28 @@ internal static partial class DesktopChecks
             Check(File.Exists(localAudio.FilePath) && File.Exists(first.FilePath) && search.Text == "M4A",
                 "delete preserves source file, audio and current filter");
             search.Clear();
+            activeTab.IsChecked = true;
+            Click(history);
             list.SelectedItem = retryRow;
             AnswerRemoval(window, retryRow, true, () => list.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice,
                 PresentationSource.FromVisual(list), Environment.TickCount, Key.Delete)
             { RoutedEvent = Keyboard.PreviewKeyDownEvent }));
-            Wait(() => list.Items.Count == 4 && list.Items.Cast<DownloadRow>().All(r => r.Id != failed.Id),
+            Wait(() => list.Items.Count == 2 && queue.Snapshot().Count == 4 &&
+                list.Items.Cast<DownloadRow>().All(r => r.Id != failed.Id && r.Status == DownloadStatus.Canceled),
                 "Delete key removes only the selected failed task");
-            activeTab.IsChecked = true;
-            Check(!showFailed.IsVisible, "removing last failure hides the shortcut");
+            Click(history);
+            Check(history.IsVisible && history.Content.Equals("查看取消记录（2）"), "cancellations stay reachable without failures");
+            Click(history);
+            Check(list.Items.Count == 2 && list.SelectedItem is DownloadRow { Status: DownloadStatus.Canceled },
+                "canceled-only history selects a canceled download");
+            search.Text = "missing";
+            void Escape() => window.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(window)!,
+                Environment.TickCount, Key.Escape)
+            { RoutedEvent = Keyboard.PreviewKeyDownEvent });
+            Escape();
+            Check(search.Text.Length == 0 && list.Items.Count == 2, "Esc clears a history search first");
+            Escape();
+            Check(activeTab.IsChecked == true && list.Items.Count == 0, "Esc returns to active from history");
             url.Text = $"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/remove.mp4";
             Click(add);
             Wait(() => list.Items.Count == 1 && add.IsEnabled, "active task to remove");
@@ -390,7 +432,7 @@ internal static partial class DesktopChecks
             AnswerRemoval(window, running, false, () => Click(ActionFor(running.Id, "删除下载记录")));
             Check(running.CanCancel, "dismissal does not cancel an active task");
             AnswerRemoval(window, running, true, () => Click(ActionFor(running.Id, "删除下载记录")));
-            Wait(() => list.Items.Count == 0 && window.AllCount.Text == "4" && window.ActiveCount.Text == "0" &&
+            Wait(() => list.Items.Count == 0 && queue.Snapshot().Count == 4 && window.ActiveCount.Text == "0" &&
                 queue.Snapshot().All(row => row.Id != running.Id), "stop and remove leaves no canceled row");
         }
         finally
@@ -551,9 +593,9 @@ internal static partial class DesktopChecks
             window.Show();
             window.UpdateLayout();
             var list = (ListBox)window.FindName("DownloadList");
-            Check(window.ActiveSection.IsChecked == true && list.Items.Count == 0 && !window.ShowFailedButton.IsVisible,
+            Check(window.ActiveSection.IsChecked == true && list.Items.Count == 0 && !window.HistoryButton.IsVisible,
                 "completed-only history stays out of the default view");
-            window.AllSection.IsChecked = true;
+            window.CompletedSection.IsChecked = true;
             window.UpdateLayout();
             var realized = Children(list).OfType<ListBoxItem>().Count();
             Check(list.Items.Count == 2000 && realized is > 0 and < 50,
