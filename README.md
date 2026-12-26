@@ -1,6 +1,6 @@
 # SavePop
 
-SavePop 是用 C#、.NET 10 和 WPF 编写的独立 Windows 视频下载器。[桌面端](src/SavePop.App/)和 [Edge 扩展](extension/) 在同一仓库维护，共用版本号，分别打包。[本机桥接](src/SavePop.Host/) 随桌面端一起提供。
+SavePop 是用 C#、.NET 10 和 WPF 编写的 Windows 视频下载器，也可以按格式接管 Edge 文件下载。[桌面端](src/SavePop.App/)和 [Edge 扩展](extension/) 在同一仓库维护，共用版本号，分别打包。[本机桥接](src/SavePop.Host/) 随桌面端一起提供。
 
 [下载 Windows 安装包](https://github.com/JavaYIC/SavePop-Desktop/releases/latest) · [单独下载 Edge 扩展 ZIP](https://github.com/JavaYIC/SavePop-Desktop/releases/latest/download/SavePop-edge-extension.zip) · [下载 1.0.1 桌面便携 ZIP](https://github.com/JavaYIC/SavePop-Desktop/releases/download/v1.0.1/SavePop-portable-windows-x64.zip)
 
@@ -14,9 +14,24 @@ SavePop 是用 C#、.NET 10 和 WPF 编写的独立 Windows 视频下载器。[�
 
 桌面端启动时默认打开「进行中」。队列空闲时，如果有失败任务，可以点「查看失败记录」跳到「全部下载」中最近的失败任务。
 
-点击任务右侧的垃圾桶，或选中任务后按 Delete，确认后删除该条记录，保留已保存的文件。对进行中的任务，确认「停止并删除」还会停止下载。删除记录也会清理该任务可识别的直链 MP4 续传缓存。如需稍后重试，请用「取消」保留记录和续传进度。删除原视频的记录后，关联的本地音频提取任务将无法再通过该记录重试。
+点击任务右侧的垃圾桶，或选中任务后按 Delete，确认后删除该条记录，保留已保存的文件。对进行中的任务，确认「停止并删除」还会停止下载。删除记录也会清理该任务可识别的直链 MP4 或普通文件续传缓存。如需稍后重试，请用「取消」保留记录和续传进度。删除原视频的记录后，关联的本地音频提取任务将无法再通过该记录重试。
 
 桌面端也可以粘贴网址，按 Enter 添加。Ctrl+L 聚焦网址，Ctrl+F 在当前分类按标题或来源查找，Esc 清空搜索。任务按完成时间或创建时间倒序排列。设置里可以选择最高可用画质、最高 1080p 或最高 720p，以及 1 至 3 项同时下载。已入队任务保留原始目录与画质设置。降低并发数不会中断已开始的任务。
+
+### 按格式接管 Edge 文件下载
+
+1. 点击 Edge 工具栏里的 SavePop，开启「允许接管文件下载」，在 Edge 弹窗中允许「管理下载」。不授权也可以继续使用视频悬浮按钮和媒体选择。
+2. 打开桌面端「设置 → 接管 Edge 文件下载」。默认选中 EXE、ZIP、RAR、7Z 和 PDF。点击格式立即生效，取消全部勾选或关闭总开关后，新的文件下载都留在 Edge。关闭总开关会保留已选格式。
+3. 在「其他格式」填写后缀，例如 `dmg tar csv`。大小写不限，按文件名最后一个后缀匹配，例如 `.tar.gz` 选 GZ。可以填写网站域名，例如 `example.com` 同时匹配它的子域名。多个域名用空格分隔，留空表示不限网站。按 Enter 或点「应用」保存。
+4. 回到网页，直接点击下载链接即可。按住 Shift 点击链接可跳过这一次。接管后在 SavePop「进行中」查看进度或取消任务。若要让 Edge 继续，恢复浏览器中的暂停任务。
+
+**为什么 Edge 里也有记录？** 浏览器先创建下载，扩展只暂停符合规则的新任务。SavePop 校验并保存文件后停止浏览器副本，Edge 中可能显示「已取消」。若桌面端无法连接、需要网页登录或保存失败，扩展会尝试恢复 Edge 原任务。暂时断网使浏览器副本中断时，已接收的桌面任务仍可继续。若浏览器也无法恢复，请在原网页重新下载。
+
+**支持范围。** 适用于 Edge 能提供 HTTP(S) 地址和文件名、桌面端可独立获取的文件。网站规则采用 Edge 提供的来源页域名，缺少来源时采用原下载地址的域名。隐私窗口、其他扩展发起的下载、浏览器已标记风险的文件、网页内存生成的文件和已经下完的小文件不参与接管。规则不会改变网页视频悬浮按钮的选择、画质或显示方式。
+
+文件沿用桌面下载位置和并发限制，同名文件自动加序号。服务器支持可靠的分段请求时使用多连接并记录断点。程序保留 Windows 互联网来源标记，不会执行安装程序。扩展不传递 Cookie、登录文件和本地目标路径，临时查询参数不写入下载记录。
+
+### 视频下载
 
 SavePop 优先选择可用的最高分辨率和帧率的 MP4，画面和音频分开时用 FFmpeg 合并。支持 YouTube 和 B 站详情页链接，以及可解析的网页媒体地址。YouTube 在同分辨率、同帧率下优先选择 HTTPS 直连，再比较码率。
 
@@ -115,7 +130,9 @@ Windows 上准备 .NET 10 SDK、Node.js、FFmpeg 和 FFprobe 后，运行 `./scr
 
 运行 `node tests/browser-smoke.mjs --reload` 可在临时扩展副本上模拟版本升级，检查 Edge 自动重载和悬浮按钮。测试只刷新回环测试页，不会修改当前 Edge 配置。
 
-不加 `--hover-only` 或 `--reload` 时，`tests/browser-smoke.mjs` 会实际向已注册的本机桥接发送一条下载任务。应先用独立数据目录和下载目录启动测试实例，并为脚本提供含有 video 元素和可下载媒体的回环测试页。
+运行 `node tests/browser-smoke.mjs --file-handoff` 会通过真实本机桥接向测试实例发送任务。先关闭日常使用的 SavePop，设置独立的 `SAVEPOP_DATA_DIR` 和 `SAVEPOP_DOWNLOADS_DIR`，在测试数据目录中将 `settings.json` 设为 `{"fileCapture":{"enabled":true,"extensions":"gz","sites":"127.0.0.1"}}`，再启动测试实例。脚本仅在临时 Edge 配置的扩展副本中预授下载权限，验证分段下载、未选格式、无重复文件和 HTTP 403 时交还 Edge。
+
+直接提供回环测试页地址时，`tests/browser-smoke.mjs` 会实际向已注册的本机桥接发送一条视频任务。应先用独立数据目录和下载目录启动测试实例，并为脚本提供含有 video 元素和可下载媒体的回环测试页。
 
 使用带声音的回环测试页时，可以追加 `--audio` 检查真实扩展弹窗。先让桌面端与测试脚本使用相同的 `SAVEPOP_DATA_DIR` 和 `SAVEPOP_DOWNLOADS_DIR` 测试路径，启用内置音频插件，然后运行 `node tests/browser-smoke.mjs http://127.0.0.1:8769/fixture.html --audio`。脚本将依次点击悬浮下载、MP3、M4A 和原始音轨，检查四次桥接回执。
 
