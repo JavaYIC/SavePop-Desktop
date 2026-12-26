@@ -52,6 +52,15 @@ public sealed record FileCaptureRules(bool Enabled = true, string Extensions = "
         Extensions.Split(' ').Contains(Path.GetExtension(file.Name)[1..], StringComparer.OrdinalIgnoreCase) &&
         (Sites.Length == 0 || Sites.Split(' ').Any(host => DownloadPlugin.MatchesHost(file.Site, host)));
 
+    public static bool ValidRequest(BridgeRequest request) =>
+        request is { TransferId: { } id, Media: null, Sound: null, Format: null, Title: null } && id != Guid.Empty &&
+        request switch
+        {
+            { Action: "file", File: { } file } => ValidFile(file) && BridgeFrames.ReadSource(request.Url) is not null,
+            { Action: "file-status" or "file-abort", Url: null, File: null } => true,
+            _ => false
+        };
+
     // The native host reads only this part of the settings without launching the desktop.
     // Cannot read the rules? Leave downloads in the browser.
     public static FileCaptureRules Read(string directory)

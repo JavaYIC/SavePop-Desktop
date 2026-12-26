@@ -13,7 +13,11 @@ public sealed record DownloadRequest(string Url, string? Title = null, string? A
     internal Protocol.TikTokSoundHint? SoundHint { get; init; }
 }
 
-public sealed record BridgeReply(bool Ok, string? Error = null);
+public sealed record BridgeReply(bool Ok, string? Error = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? FileState { get; init; }
+}
 
 public sealed record DownloadPreferences(string DownloadsDirectory, int? MaximumVideoHeight = null,
     int MaximumConcurrentDownloads = 1)
@@ -45,6 +49,8 @@ public sealed record DownloadState(
     public Guid? SourceVideoId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public PostSelection? Media { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Protocol.BrowserFile? File { get; init; }
 }
 
 internal sealed record DownloadProgress(DownloadStatus Status, double? Percent = null,
@@ -64,6 +70,7 @@ public sealed class DownloadQueue : IAsyncDisposable
         public string? LocalVideo { get; init; }
         public PostSelection? Selection { get; init; }
         public PostMedia? Media { get; init; }
+        public Protocol.BrowserFile? File { get; init; }
         public TikTokSound? PageSound { get; init; }
         public CancellationTokenSource Stop { get; } = new();
         public LinkedListNode<Job>? PendingNode { get; set; }
@@ -78,6 +85,7 @@ public sealed class DownloadQueue : IAsyncDisposable
     private readonly Dictionary<Guid, DownloadState> history;
     private readonly Dictionary<Guid, Job> active = new();
     private readonly Dictionary<Guid, Uri> retrySources = new();
+    private readonly Queue<Guid> removedFiles = new();
     private readonly HashSet<string> activeSources = new(StringComparer.Ordinal);
     private readonly LinkedList<Job> pending = new();
     private readonly string historyPath;
@@ -267,6 +275,61 @@ public sealed class DownloadQueue : IAsyncDisposable
         }, cancellationToken);
     }
 
+    internal Task<BridgeReply> EnqueueFileAsync(Guid id, string url, Protocol.BrowserFile file, CancellationToken token) =>
+        ScheduleAsync(() =>
+        {
+            if (id == Guid.Empty || ReadSource(url) is not { } source ||
+                !FileCaptureRules.Read(Path.GetDirectoryName(historyPath)!).Accepts(file))
+                return new(false, "此文件不在接管范围内。");
+            if (history.ContainsKey(id) || removedFiles.Contains(id))
+                return new(false, "此接管请求已处理。");
+
+            // Expiring parameters and opaque download endpoints belong only to this process.
+            string? retry = FileRetryUrl(source, file);
+            var selected = new DownloadPreferences(preferences.DownloadsDirectory,
+                MaximumConcurrentDownloads: preferences.MaximumConcurrentDownloads);
+            var row = new DownloadState(id, retry ?? source.GetLeftPart(UriPartial.Authority) + "/",
+                file.Name, DownloadStatus.Queued, null, null, null, DateTimeOffset.UtcNow,
+                RetryUrl: retry, Preferences: selected)
+            { File = file };
+            var reply = QueueJob(source, row, selected);
+            return reply.Ok ? reply with { FileState = "running" } : reply;
+        }, token);
+
+    private static string? FileRetryUrl(Uri source, Protocol.BrowserFile file) =>
+        source.Query.Length == 0 && FileCaptureRules.ValidFile(file) &&
+            source.AbsolutePath.EndsWith(Path.GetExtension(file.Name), StringComparison.OrdinalIgnoreCase)
+            ? source.AbsoluteUri : null;
+
+    internal BridgeReply FileStatus(Guid id)
+    {
+        DownloadState? row;
+        lock (gate)
+        {
+            if (!history.TryGetValue(id, out row) || row.File is null)
+                return new(true) { FileState = removedFiles.Contains(id) ? "canceled" : "missing" };
+        }
+        // Only acknowledge an actual published file. Never expose a local path to the extension.
+        var state = row.Status switch
+        {
+            DownloadStatus.Completed => HasPublishedFile(row.FilePath, row.File.Bytes) ? "completed" : "failed",
+            DownloadStatus.Failed => "failed",
+            DownloadStatus.Canceled or DownloadStatus.Canceling => "canceled",
+            _ => "running"
+        };
+        return new(true) { FileState = state };
+    }
+
+    private static bool HasPublishedFile(string? path, long size)
+    {
+        try
+        {
+            return path is not null && new FileInfo(path) is { Exists: true, Length: > 0 } info &&
+                (size == 0 || size == info.Length);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+    }
+
     private static BridgeReply AudioUnavailable() =>
         new(false, "此音频格式未启用，请在 SavePop 的「插件」中开启「音频提取」。");
 
@@ -338,7 +401,7 @@ public sealed class DownloadQueue : IAsyncDisposable
 
     private static bool IsCompletedVideo(DownloadState video) =>
         video.Status == DownloadStatus.Completed && video.Preferences?.AudioFormat is null && video.Preferences?.VideoOnly != true &&
-        video.SourceVideoId is null && video.FilePath is { } path &&
+        video.SourceVideoId is null && video.File is null && video.FilePath is { } path &&
         path.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase);
 
     public Task<BridgeReply> RetryAsync(Guid id, CancellationToken cancellationToken = default) =>
@@ -353,7 +416,7 @@ public sealed class DownloadQueue : IAsyncDisposable
         row is
         {
             CanRetry: true, RequiresYouTubeSignIn: true, Status: DownloadStatus.Failed,
-            Media: null, SourceVideoId: null
+            Media: null, SourceVideoId: null, File: null
         } && row.Preferences?.TikTokSound != true &&
         ReadSource(row.RetryUrl) is { } retry && IsYouTube(retry) &&
         GetSafeRetryUrl(retry) is { } watch && MatchesOriginalSource(ReadSource(row.Url), watch)
@@ -442,11 +505,14 @@ public sealed class DownloadQueue : IAsyncDisposable
             return reply;
         }, token);
 
-    public BridgeReply Cancel(Guid id)
+    public BridgeReply Cancel(Guid id) => Cancel(id, fileOnly: false);
+
+    internal BridgeReply Cancel(Guid id, bool fileOnly)
     {
         lock (gate)
         {
-            if (!active.TryGetValue(id, out var job) || job.UserCanceled || closing || shutdown is not null)
+            if (!active.TryGetValue(id, out var job) || (fileOnly && job.File is null) ||
+                job.UserCanceled || closing || shutdown is not null)
                 return new(false, "此任务目前无法取消。");
 
             if (job.PendingNode is { } node)
@@ -514,7 +580,7 @@ public sealed class DownloadQueue : IAsyncDisposable
                 Status: not DownloadStatus.Completed, FilePath: null,
                 SourceVideoId: null, Media: null, Preferences: { } saved
             } &&
-            ReadSource(removed.Url) is { } source && DirectMp4Downloader.IsDirectLink(source))
+            (removed.File is not null || ReadSource(removed.Url) is { } source && DirectMp4Downloader.IsDirectLink(source)))
             await Task.Run(() => Mp4ResumeCheckpoint.RemoveForDeletedJob(saved, id)).ConfigureAwait(false);
         return result;
     }
@@ -533,6 +599,12 @@ public sealed class DownloadQueue : IAsyncDisposable
         }
         orderedIds = null;
         retrySources.Remove(id);
+        if (row.File is not null)
+        {
+            // A user deletion must not cause Edge to restart the same download.
+            removedFiles.Enqueue(id);
+            if (removedFiles.Count > 128) removedFiles.Dequeue();
+        }
         return new(true);
     }
 
@@ -560,17 +632,19 @@ public sealed class DownloadQueue : IAsyncDisposable
                 return new(false, "找不到原视频的下载记录，请重新选择视频。");
             localVideo = video.FilePath;
         }
-        if (row.Media is null && downloader.MissingTools(source, jobPreferences.AudioFormat,
+        if (row.Media is null && row.File is null && downloader.MissingTools(source, jobPreferences.AudioFormat,
             localVideo is not null, jobPreferences.TikTokSound, jobPreferences.VideoOnly) is { } error)
             return new(false, error);
 
         var key = row.SourceVideoId is { } localId ? $"local:{localId:N}" : row.RetryUrl ?? source.AbsoluteUri;
         if (row.Media is not null) key = PostKey(row.Media);
+        if (row.File is not null) key = "file|" + source.AbsoluteUri;
         if (jobPreferences.AudioFormat is { } format) key = $"{format}|{key}";
         if (jobPreferences.VideoOnly) key = $"video-only|{key}";
         if (jobPreferences.TikTokSound) key = $"tiktok-sound|{key}";
         if (activeSources.Contains(key))
-            return new(false, jobPreferences.VideoOnly ? "这条仅视频任务已在队列中。" :
+            return new(false, row.File is not null ? "此文件已在下载队列中。" :
+                jobPreferences.VideoOnly ? "这条仅视频任务已在队列中。" :
                 jobPreferences.AudioFormat is null ? "这条视频已在下载队列中。" : "此音频格式已在队列中。");
 
         var previous = history.GetValueOrDefault(row.Id);
@@ -593,7 +667,8 @@ public sealed class DownloadQueue : IAsyncDisposable
             YouTubeLogin = youTubeLogin,
             PageSound = pageSound,
             LocalVideo = localVideo,
-            Selection = row.Media
+            Selection = row.Media,
+            File = row.File
         };
         AddJob(job);
         StartPendingJobs();
@@ -629,7 +704,8 @@ public sealed class DownloadQueue : IAsyncDisposable
         try
         {
             job.Stop.Token.ThrowIfCancellationRequested();
-            string preparing = job.YouTubeLogin is not null ? "正在使用本次 YouTube 登录信息" :
+            string preparing = job.File is not null ? "正在连接文件服务器" :
+                job.YouTubeLogin is not null ? "正在使用本次 YouTube 登录信息" :
                 job.Selection is not null ? "正在读取所选媒体" :
                 job.Preferences.VideoOnly ? "正在查找 B 站视频轨" :
                 job.PageSound is not null ? "正在读取 Edge 页面配乐" :
@@ -641,22 +717,26 @@ public sealed class DownloadQueue : IAsyncDisposable
             var media = job.Media;
             if (media is null && job.Selection is { } selected)
                 media = await posts.ResolveAsync(job.Source, selected, job.Stop.Token).ConfigureAwait(false);
-            result = await downloader.DownloadAsync(job.Source, job.Id, job.Preferences,
-                title => Update(job, item => item with { Title = CleanTitle(title, job.Source.Host) }),
-                progress => Update(job, item => item with
-                {
-                    Status = progress.Status,
-                    Percent = progress.Percent is { } percent && double.IsFinite(percent)
+            void Report(DownloadProgress progress) => Update(job, item => item with
+            {
+                Status = progress.Status,
+                Percent = progress.Percent is { } percent && double.IsFinite(percent)
                         ? Math.Clamp(percent, 0, 100) : null,
-                    Detail = progress.Detail ?? progress.Status switch
-                    {
-                        DownloadStatus.Preparing => preparing,
-                        DownloadStatus.Merging => "正在合并音视频",
-                        _ => "正在下载"
-                    },
-                    BytesPerSecond = progress.BytesPerSecond,
-                    EstimatedRemaining = progress.EstimatedRemaining
-                }), job.Stop.Token, job.YouTubeLogin, job.LocalVideo, media, job.PageSound).ConfigureAwait(false);
+                Detail = progress.Detail ?? progress.Status switch
+                {
+                    DownloadStatus.Preparing => preparing,
+                    DownloadStatus.Merging => "正在合并音视频",
+                    _ => "正在下载"
+                },
+                BytesPerSecond = progress.BytesPerSecond,
+                EstimatedRemaining = progress.EstimatedRemaining
+            });
+            result = job.File is { } file
+                ? await BrowserFileDownloader.DownloadAsync(job.Source, job.Id, job.Preferences,
+                    file, Report, job.Stop.Token).ConfigureAwait(false)
+                : await downloader.DownloadAsync(job.Source, job.Id, job.Preferences,
+                    title => Update(job, item => item with { Title = CleanTitle(title, job.Source.Host) }),
+                    Report, job.Stop.Token, job.YouTubeLogin, job.LocalVideo, media, job.PageSound).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (job.Stop.IsCancellationRequested)
         {
@@ -839,7 +919,8 @@ public sealed class DownloadQueue : IAsyncDisposable
     {
         var source = ReadSource(row.Url);
         var retry = ReadSource(row.RetryUrl);
-        var retryUrl = retry is not null ? GetSafeRetryUrl(retry)
+        var retryUrl = row.File is { } captured ? (retry is not null ? FileRetryUrl(retry, captured) : null)
+            : retry is not null ? GetSafeRetryUrl(retry)
             : row.Preferences is null && source is not null ? GetSafeRetryUrl(source, legacy: true) : null;
         if (row.RetryUrl is not null && (retryUrl is null || !MatchesOriginalSource(source, retryUrl)))
         {
@@ -851,7 +932,9 @@ public sealed class DownloadQueue : IAsyncDisposable
         bool local = row.SourceVideoId.HasValue;
         bool validLocal = local && row.SourceVideoId != Guid.Empty && row.SourceVideoId != row.Id &&
             row.Preferences?.AudioFormat is not null && source is not null && row.RetryUrl is null;
-        if (row.Media is { } media && (!media.Valid || local || row.Preferences is not { AudioFormat: null } ||
+        if (row.File is { } file && (!FileCaptureRules.ValidFile(file) || source is null || local ||
+            row.Media is not null || row.Preferences is not { AudioFormat: null, PluginFolder: null, VideoOnly: false, TikTokSound: false }) ||
+            row.Media is { } media && (!media.Valid || local || row.Preferences is not { AudioFormat: null } ||
             PostAddress.Parse(row.Url) is null) || (local && !validLocal) || row.Preferences is { } saved &&
             (saved.MaximumVideoHeight is not (null or 720 or 1080) ||
              saved.MaximumConcurrentDownloads is < 1 or > 3 ||
@@ -864,7 +947,7 @@ public sealed class DownloadQueue : IAsyncDisposable
              !ValidPath(saved.DownloadsDirectory)))
         {
             // Do not silently redirect a retry to another folder when the original path is damaged.
-            row = row with { Preferences = preferences, SourceVideoId = null, Media = null };
+            row = row with { Preferences = preferences, SourceVideoId = null, Media = null, File = null };
             validLocal = false;
             retryUrl = null;
             healthy = false;
@@ -872,8 +955,9 @@ public sealed class DownloadQueue : IAsyncDisposable
         bool completed = row.Status == DownloadStatus.Completed;
         bool redditGif = row.Media is null && row.Preferences is { AudioFormat: null } && !local &&
             row.FilePath?.EndsWith(".gif", StringComparison.OrdinalIgnoreCase) == true && PostAddress.Reddit(source) is not null;
-        if (row.FilePath is not null && (!ValidPath(row.FilePath) ||
-            !redditGif && !(row.Media?.Matches(row.FilePath) ?? AudioExtractor.MatchesOutput(row.FilePath, row.Preferences?.AudioFormat))))
+        if (row.FilePath is not null && (!ValidPath(row.FilePath) || (row.File is not null
+            ? !row.FilePath.EndsWith(Path.GetExtension(row.File.Name), StringComparison.OrdinalIgnoreCase)
+            : !redditGif && !(row.Media?.Matches(row.FilePath) ?? AudioExtractor.MatchesOutput(row.FilePath, row.Preferences?.AudioFormat)))))
         {
             healthy = false;
             row = row with { FilePath = null };
@@ -891,7 +975,7 @@ public sealed class DownloadQueue : IAsyncDisposable
         return row with
         {
             Url = source?.GetLeftPart(UriPartial.Path) ?? "",
-            Title = CleanTitle(row.Title, source?.Host ?? "视频"),
+            Title = row.File?.Name ?? CleanTitle(row.Title, source?.Host ?? "视频"),
             Percent = completed ? 100 : null,
             CompletedAt = completed ? row.CompletedAt : null,
             FilePath = completed ? row.FilePath : null,

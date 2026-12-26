@@ -1,7 +1,9 @@
 using System.IO.Compression;
+using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using SavePop.Core;
 using SavePop.Protocol;
 
@@ -67,6 +69,7 @@ internal static class BrowserFileChecks
                 catch (DownloadException) { check(true, "browser transfer rejected " + path); }
             }
             check(!leaked && !File.Exists(Path.Combine(output, "broken.exe")), "no cookies, referrer or invalid executable");
+            await CheckBridge(output, origin, file, bytes, check, stop.Token);
         }
         finally
         {
@@ -115,5 +118,60 @@ internal static class BrowserFileChecks
                 catch (IOException) when (path is "/redirect" or "/whole") { }
             }
         }
+    }
+
+    private static async Task CheckBridge(string output, string origin, BrowserFile file, byte[] expected,
+        Action<bool, string> check, CancellationToken token)
+    {
+        var pipeName = "SavePop.Test." + Guid.NewGuid().ToString("N");
+        var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        async Task<BridgeReply> Send(BridgeRequest command)
+        {
+            await using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            await client.ConnectAsync(3000, token);
+            await BridgeFrames.WriteAsync(client, JsonSerializer.SerializeToUtf8Bytes(command, json), token);
+            return JsonSerializer.Deserialize<BridgeReply>(await BridgeFrames.ReadAsync(client, token)
+                ?? throw new EndOfStreamException(), json)!;
+        }
+
+        Guid id = Guid.NewGuid();
+        var request = new BridgeRequest("file", origin + "/range?test=ephemeral", null) { File = file, TransferId = id };
+        var status = new BridgeRequest("file-status", null, null) { TransferId = id };
+        var folder = Path.Combine(output, "bridge");
+        var settings = Path.Combine(folder, "settings.json");
+        await using (var queue = new DownloadQueue(folder, folder, Path.Combine(folder, "missing-tools")))
+        await using (var server = new PipeServer(queue, pipeName))
+        {
+            File.WriteAllText(settings, """{"fileCapture":{"enabled":true,"extensions":"pdf","sites":""}}""");
+            check(!(await Send(request)).Ok && queue.Snapshot().Count == 0, "desktop enforces suffix selection even for a stale extension");
+            File.WriteAllText(settings, """{"fileCapture":{"enabled":true,"extensions":"zip","sites":"example.com"}}""");
+            check(!(await Send(request with { File = file with { Site = "wrong.com" } })).Ok &&
+                !(await Send(request with { File = file with { Name = "../bad.zip" } })).Ok &&
+                !(await Send(request with { Action = "download" })).Ok &&
+                !(await Send(status with { Url = origin })).Ok && (await Send(status)).FileState == "missing",
+                "bridge rejects a disallowed website, unsafe name or mixed file and video commands");
+            check((await Send(request)) is { Ok: true, FileState: "running" } && !(await Send(request)).Ok,
+                "file bridge admits one durable transfer without media tools");
+            BridgeReply reply;
+            do
+            {
+                await Task.Delay(20, token);
+                reply = await Send(status);
+            } while (reply.FileState == "running");
+            var row = queue.Snapshot().Single();
+            check(reply.FileState == "completed" && row.File == file && row.FilePath is { } path &&
+                File.ReadAllBytes(path).SequenceEqual(expected) && row.RetryUrl is null &&
+                !File.ReadAllText(Path.Combine(folder, "downloads.json")).Contains("ephemeral"),
+                "file status confirms publication; signed parameters never enter history");
+        }
+        await using var restored = new DownloadQueue(folder, folder, folder);
+        var saved = restored.Snapshot().Single();
+        check(restored.HistoryWarning is null && saved.FilePath is not null && saved.File == file &&
+            restored.FileStatus(id).FileState == "completed", "ordinary files survive a restart without video classification");
+        string target = saved.FilePath!;
+        File.Move(target, target + ".moved");
+        check(restored.FileStatus(id).FileState == "failed" && (await restored.RemoveAsync(id)).Ok &&
+            restored.FileStatus(id).FileState == "canceled" && File.Exists(target + ".moved"),
+            "missing output allows fallback; deliberate deletion suppresses fallback and keeps the file");
     }
 }

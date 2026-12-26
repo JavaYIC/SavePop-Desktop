@@ -32,6 +32,7 @@ public sealed class DownloadRow : INotifyPropertyChanged
         FilePath?.EndsWith(".gif", StringComparison.OrdinalIgnoreCase) == true;
     private string MediaDescription => state.Media?.Kind switch
     {
+        _ when state.File is { } file => Path.GetExtension(file.Name)[1..].ToUpperInvariant() + " 文件",
         PostMediaKind.Photo => "图片",
         _ when IsGif => "GIF",
         PostMediaKind.Video => "MP4",
@@ -41,7 +42,7 @@ public sealed class DownloadRow : INotifyPropertyChanged
         _ => AudioDescription
     };
     internal Uri? Source => Protocol.BridgeFrames.ReadSource(state.Url);
-    public bool CanExtractAudio => CanShowFile && AudioFormat is null && state.Preferences?.VideoOnly != true && Source is { } source &&
+    public bool CanExtractAudio => CanShowFile && state.File is null && AudioFormat is null && state.Preferences?.VideoOnly != true && Source is { } source &&
         FilePath!.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) &&
         plugins?.AudioFormatsFor(source).Count > 0;
     internal void RefreshActions() => PropertyChanged?.Invoke(this, new(nameof(CanExtractAudio)));
@@ -114,7 +115,7 @@ public sealed class DownloadRow : INotifyPropertyChanged
     public string StatusLabel => Status switch
     {
         DownloadStatus.Queued => "等待下载",
-        DownloadStatus.Preparing => "正在解析",
+        DownloadStatus.Preparing => state.File is null ? "正在解析" : "正在连接",
         DownloadStatus.Downloading when HasProgress => $"下载中 {Percent:0}%",
         DownloadStatus.Downloading => "下载中",
         DownloadStatus.Merging when state.Media?.Kind == PostMediaKind.Gif => "生成动图",
@@ -130,6 +131,7 @@ public sealed class DownloadRow : INotifyPropertyChanged
 
     public string Glyph => Status switch
     {
+        DownloadStatus.Completed when state.File is not null => "\uE8A5",
         DownloadStatus.Completed when AudioFormat is not null => "\uE8D6",
         DownloadStatus.Completed when state.Media?.Kind == PostMediaKind.Photo || IsGif => "\uEB9F",
         DownloadStatus.Completed => "\uE8B2",

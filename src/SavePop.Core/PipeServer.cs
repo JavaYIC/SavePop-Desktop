@@ -43,6 +43,14 @@ public sealed class PipeServer : IAsyncDisposable
                     var request = JsonSerializer.Deserialize<BridgeRequest>(bytes, Json);
                     result = request switch
                     {
+                        { TransferId: { } id } when FileCaptureRules.ValidRequest(request) => request.Action switch
+                        {
+                            "file" => await queue.EnqueueFileAsync(id, request.Url!, request.File!, requestTimeout.Token)
+                                .ConfigureAwait(false),
+                            "file-status" => queue.FileStatus(id),
+                            _ => queue.Cancel(id, fileOnly: true)
+                        },
+                        { TransferId: not null } or { File: not null } => new(false, "文件接管请求无效。"),
                         { Sound: not null, Action: not "tiktok-sound" } => new(false, "配乐信息与操作不匹配。"),
                         { Action: "ping" } => new(true),
                         { Action: "select", Format: null, Media: null or { Length: <= PostAddress.Limit } } when

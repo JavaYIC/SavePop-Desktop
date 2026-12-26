@@ -20,13 +20,16 @@ internal static class Program
         Reply reply;
         try
         {
-            byte[]? data = await BridgeFrames.ReadAsync(input);
-            if (data is null)
+            // Keep one native connection open while Edge is holding a paused file.
+            // Media commands retain their existing one-message lifetime.
+            while (true)
             {
-                return 0;
+                byte[]? data = await BridgeFrames.ReadAsync(input);
+                if (data is null) return 0;
+                reply = await HandleAsync(data);
+                if (reply.FileState != "running") break;
+                await BridgeFrames.WriteAsync(output, JsonSerializer.SerializeToUtf8Bytes(reply, Json));
             }
-
-            reply = await HandleAsync(data);
         }
         catch (JsonException)
         {
@@ -63,6 +66,16 @@ internal static class Program
     private static async Task<Reply> HandleAsync(byte[] data)
     {
         var request = JsonSerializer.Deserialize<BridgeRequest>(data, Json);
+        if (request?.Action == "file-rules")
+        {
+            var directory = SavePopStorage.DataDirectory(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+            return new Reply(true, FileRules: File.Exists(AppPath) ? FileCaptureRules.Read(directory) : new(false));
+        }
+        if (request is { TransferId: not null } or { File: not null })
+        {
+            if (!FileCaptureRules.ValidRequest(request)) return new Reply(false, "文件接管请求无效。");
+            return await ForwardAsync(data, start: request.Action == "file");
+        }
         if (request?.Action == "ping")
         {
             if (!File.Exists(AppPath)) return new Reply(false, "找不到 SavePop 桌面端，请检查安装目录。");
@@ -94,8 +107,13 @@ internal static class Program
             return new Reply(false, "请选择有效的 HTTP 或 HTTPS 视频地址。");
         }
 
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
-        await using NamedPipeClientStream pipe = await ConnectAsync(timeout.Token);
+        return await ForwardAsync(data, start: true);
+    }
+
+    private static async Task<Reply> ForwardAsync(byte[] data, bool start)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(start ? 12 : 3));
+        await using NamedPipeClientStream pipe = await ConnectAsync(timeout.Token, start);
         // Both ends deserialize the same contract. Encoding again can expand query
         // separators into JSON escapes and push a valid request past the frame limit.
         await BridgeFrames.WriteAsync(pipe, data, timeout.Token);
@@ -105,7 +123,7 @@ internal static class Program
             : new Reply(false, "SavePop 未确认收到任务，请查看桌面下载列表。");
     }
 
-    private static async Task<NamedPipeClientStream> ConnectAsync(CancellationToken cancellationToken)
+    private static async Task<NamedPipeClientStream> ConnectAsync(CancellationToken cancellationToken, bool start)
     {
         var pipe = new NamedPipeClientStream(
             ".", BridgeFrames.PipeName, PipeDirection.InOut,
@@ -114,9 +132,9 @@ internal static class Program
         {
             try
             {
-                await pipe.ConnectAsync(300, cancellationToken);
+                await pipe.ConnectAsync(start ? 300 : 1500, cancellationToken);
             }
-            catch (TimeoutException)
+            catch (TimeoutException) when (start)
             {
                 if (!File.Exists(AppPath))
                 {
@@ -145,5 +163,7 @@ internal static class Program
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? AudioFormats = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool TikTokSound = false,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool BiliVideoOnly = false,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DesktopVersion = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DesktopVersion = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FileCaptureRules? FileRules = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FileState = null);
 }
