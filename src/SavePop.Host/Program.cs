@@ -27,7 +27,7 @@ internal static class Program
                 byte[]? data = await BridgeFrames.ReadAsync(input);
                 if (data is null) return 0;
                 reply = await HandleAsync(data);
-                if (reply.FileState != "running") break;
+                if (reply.FileState is not ("running" or "renew")) break;
                 await BridgeFrames.WriteAsync(output, JsonSerializer.SerializeToUtf8Bytes(reply, Json));
             }
         }
@@ -71,7 +71,7 @@ internal static class Program
             var directory = SavePopStorage.DataDirectory(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
             return new Reply(true, FileRules: File.Exists(AppPath) ? FileCaptureRules.Read(directory) : new(false));
         }
-        if (request is { TransferId: not null } or { File: not null })
+        if (request is { TransferId: not null } or { File: not null } or { CanRenew: true })
         {
             if (!FileCaptureRules.ValidRequest(request)) return new Reply(false, "文件接管请求无效。");
             return await ForwardAsync(data, start: request.Action == "file");

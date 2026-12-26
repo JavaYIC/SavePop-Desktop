@@ -217,6 +217,42 @@ internal static class BrowserFileChecks
                 File.ReadAllBytes(path).SequenceEqual(expected) && row.RetryUrl is null &&
                 !File.ReadAllText(Path.Combine(folder, "downloads.json")).Contains("ephemeral"),
                 "file status confirms publication; signed parameters never enter history");
+            foreach (bool cancel in new[] { false, true })
+            {
+                Guid freshId = Guid.NewGuid();
+                var first = request with
+                {
+                    Url = origin + "/renew?old",
+                    TransferId = freshId,
+                    CanRenew = true,
+                    File = file with { Bytes = 3 * 64 * 1024 }
+                };
+                var tick = status with { TransferId = freshId };
+                var next = first with { Action = "file-renew", CanRenew = false, Url = origin + "/renew?fresh" };
+                check(!(await Send(next)).Ok && (await Send(first)).Ok, "only an active waiting file accepts renewal");
+                do
+                {
+                    await Task.Delay(20, token);
+                    reply = await Send(tick);
+                } while (reply.FileState == "running");
+                check(reply.FileState == "renew" && !(await Send(next with { Url = first.Url })).Ok &&
+                    !(await Send(next with { File = file })).Ok &&
+                    !(await Send(next with { Url = origin + "/different?fresh" })).Ok,
+                    "waiting bridge refuses reused, substituted, and cross-resource download tickets");
+                if (cancel) await Send(tick with { Action = "file-abort" });
+                else check((await Send(next)).Ok && !(await Send(next)).Ok, "replacement is single-use");
+                do
+                {
+                    await Task.Delay(20, token);
+                    reply = await Send(tick);
+                } while (reply.FileState is "running" or "renew");
+                var updated = queue.Snapshot().Single(x => x.Id == freshId);
+                check(cancel ? reply.FileState == "canceled" : reply.FileState == "completed" &&
+                    updated.FilePath is not null && File.ReadAllBytes(updated.FilePath).SequenceEqual(expected[..(3 * 64 * 1024)]) &&
+                    !File.ReadAllText(Path.Combine(folder, "downloads.json")).Contains("/renew?"),
+                    "renewal stays in the same queue row and honors cancellation: " + cancel);
+                check((await queue.RemoveAsync(freshId)).Ok, "renewal job cleaned up");
+            }
         }
         await using var restored = new DownloadQueue(folder, folder, folder);
         var saved = restored.Snapshot().Single();

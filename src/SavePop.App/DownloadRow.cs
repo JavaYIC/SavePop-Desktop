@@ -115,6 +115,7 @@ public sealed class DownloadRow : INotifyPropertyChanged
     public string StatusLabel => Status switch
     {
         DownloadStatus.Queued => "等待下载",
+        DownloadStatus.Preparing when state.File is not null && state.Percent.HasValue => "更新链接",
         DownloadStatus.Preparing => state.File is null ? "正在解析" : "正在连接",
         DownloadStatus.Downloading when HasProgress => $"下载中 {Percent:0}%",
         DownloadStatus.Downloading => "下载中",

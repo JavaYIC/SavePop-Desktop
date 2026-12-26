@@ -71,6 +71,8 @@ public sealed class DownloadQueue : IAsyncDisposable
         public PostSelection? Selection { get; init; }
         public PostMedia? Media { get; init; }
         public Protocol.BrowserFile? File { get; init; }
+        public bool CanRenew { get; init; }
+        public FileRenewal? Renewal { get; set; }
         public TikTokSound? PageSound { get; init; }
         public CancellationTokenSource Stop { get; } = new();
         public LinkedListNode<Job>? PendingNode { get; set; }
@@ -80,6 +82,7 @@ public sealed class DownloadQueue : IAsyncDisposable
         public TaskCompletionSource<BridgeReply>? Removal { get; set; }
     }
 
+    private sealed record FileRenewal(Uri Expired, TaskCompletionSource<Uri?> Result);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly object gate = new();
     private readonly Dictionary<Guid, DownloadState> history;
@@ -275,7 +278,8 @@ public sealed class DownloadQueue : IAsyncDisposable
         }, cancellationToken);
     }
 
-    internal Task<BridgeReply> EnqueueFileAsync(Guid id, string url, Protocol.BrowserFile file, CancellationToken token) =>
+    internal Task<BridgeReply> EnqueueFileAsync(Guid id, string url, Protocol.BrowserFile file, CancellationToken token,
+        bool canRenew = false) =>
         ScheduleAsync(() =>
         {
             if (id == Guid.Empty || ReadSource(url) is not { } source ||
@@ -292,7 +296,7 @@ public sealed class DownloadQueue : IAsyncDisposable
                 file.Name, DownloadStatus.Queued, null, null, null, DateTimeOffset.UtcNow,
                 RetryUrl: retry, Preferences: selected)
             { File = file };
-            var reply = QueueJob(source, row, selected);
+            var reply = QueueJob(source, row, selected, canRenew: canRenew);
             return reply.Ok ? reply with { FileState = "running" } : reply;
         }, token);
 
@@ -308,6 +312,9 @@ public sealed class DownloadQueue : IAsyncDisposable
         {
             if (!history.TryGetValue(id, out row) || row.File is null)
                 return new(true) { FileState = removedFiles.Contains(id) ? "canceled" : "missing" };
+            if (active.TryGetValue(id, out var job) && !job.UserCanceled &&
+                job.Renewal is { Result.Task.IsCompleted: false })
+                return new(true) { FileState = "renew" };
         }
         // Only acknowledge an actual published file. Never expose a local path to the extension.
         var state = row.Status switch
@@ -318,6 +325,43 @@ public sealed class DownloadQueue : IAsyncDisposable
             _ => "running"
         };
         return new(true) { FileState = state };
+    }
+
+    private async Task<Uri?> WaitForFileLinkAsync(Job job, Uri expired, CancellationToken token)
+    {
+        var pendingLink = new FileRenewal(expired, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        lock (gate) job.Renewal = pendingLink;
+        try
+        {
+            Update(job, row => row with
+            {
+                Status = DownloadStatus.Preparing,
+                Percent = row.Percent ?? 0,
+                Detail = "正在通过 Edge 更新下载链接",
+                BytesPerSecond = null,
+                EstimatedRemaining = null
+            });
+            return await pendingLink.Result.Task.WaitAsync(TimeSpan.FromSeconds(90), token).ConfigureAwait(false);
+        }
+        catch (TimeoutException) { return null; }
+        finally { lock (gate) job.Renewal = null; }
+    }
+
+    internal BridgeReply RenewFile(Guid id, string? url, Protocol.BrowserFile? file)
+    {
+        Uri? fresh = ReadSource(url);
+        if (url is not null && (fresh is null || file is null ||
+            !FileCaptureRules.Read(Path.GetDirectoryName(historyPath)!).Accepts(file)))
+            return new(false, "此文件已不在接管范围内。");
+        lock (gate)
+        {
+            if (!active.TryGetValue(id, out var job) || job.UserCanceled || job.Stop.IsCancellationRequested ||
+                job.Renewal is not { } pendingLink || (fresh is not null &&
+                    (file != job.File || !BrowserFileDownloader.SameResource(pendingLink.Expired, fresh))) ||
+                !pendingLink.Result.TrySetResult(fresh))
+                return new(false, "此任务不接受该续传链接。");
+            return new(true) { FileState = "running" };
+        }
     }
 
     private static bool HasPublishedFile(string? path, long size)
@@ -621,7 +665,7 @@ public sealed class DownloadQueue : IAsyncDisposable
 
     // The caller holds gate until both the durable queue record and the live job are in place.
     private BridgeReply QueueJob(Uri source, DownloadState row, DownloadPreferences jobPreferences,
-        YouTubeSession.Selection? youTubeLogin = null, TikTokSound? pageSound = null)
+        YouTubeSession.Selection? youTubeLogin = null, TikTokSound? pageSound = null, bool canRenew = false)
     {
         if (CheckReady() is { } blocked) return blocked;
         string? localVideo = null;
@@ -668,7 +712,8 @@ public sealed class DownloadQueue : IAsyncDisposable
             PageSound = pageSound,
             LocalVideo = localVideo,
             Selection = row.Media,
-            File = row.File
+            File = row.File,
+            CanRenew = canRenew
         };
         AddJob(job);
         StartPendingJobs();
@@ -733,7 +778,8 @@ public sealed class DownloadQueue : IAsyncDisposable
             });
             result = job.File is { } file
                 ? await BrowserFileDownloader.DownloadAsync(job.Source, job.Id, job.Preferences,
-                    file, Report, job.Stop.Token).ConfigureAwait(false)
+                    file, Report, job.Stop.Token,
+                    job.CanRenew ? (expired, token) => WaitForFileLinkAsync(job, expired, token) : null).ConfigureAwait(false)
                 : await downloader.DownloadAsync(job.Source, job.Id, job.Preferences,
                     title => Update(job, item => item with { Title = CleanTitle(title, job.Source.Host) }),
                     Report, job.Stop.Token, job.YouTubeLogin, job.LocalVideo, media, job.PageSound).ConfigureAwait(false);

@@ -13,6 +13,9 @@ public sealed record BridgeRequest(string? Action, string? Url, string? Title, s
     public Guid? TransferId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public BrowserFile? File { get; init; }
+    // A live extension may supply a replacement URL when the originating page is still available.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool CanRenew { get; init; }
 }
 
 // Filename is a leaf supplied by the browser. No target directory, cookies or arbitrary headers.
