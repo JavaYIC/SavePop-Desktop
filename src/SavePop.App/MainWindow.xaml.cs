@@ -762,6 +762,7 @@ public partial class MainWindow : Window
             VideoQualityBox.SelectedIndex = Array.IndexOf(VideoQualityLimits, current.MaximumVideoHeight);
             DownloadConcurrencyBox.SelectedIndex = current.MaximumConcurrentDownloads - 1;
             AutoUpdateCheckBox.IsChecked = current.CheckUpdatesAutomatically;
+            RefreshCaptureSettings(current.FileCapture);
         }
         finally
         {

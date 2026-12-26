@@ -1,17 +1,24 @@
 using System.IO;
 using System.Text.Json;
+using SavePop.Core;
 
 namespace SavePop.App;
 
 public sealed record SavePopSettings(
     string DownloadsDirectory, int? MaximumVideoHeight = null, bool CheckUpdatesAutomatically = true,
-    int MaximumConcurrentDownloads = 1);
+    int MaximumConcurrentDownloads = 1)
+{
+    public FileCaptureRules FileCapture { get; init; } = new();
+}
 
 public sealed class SavePopSettingsStore
 {
     private sealed record Preferences(
         string? DownloadsDirectory = null, int? MaximumVideoHeight = null, bool CheckUpdatesAutomatically = true,
-        int MaximumConcurrentDownloads = 1);
+        int MaximumConcurrentDownloads = 1)
+    {
+        public FileCaptureRules FileCapture { get; init; } = new();
+    }
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private readonly string settingsPath;
@@ -41,6 +48,8 @@ public sealed class SavePopSettingsStore
             throw new ArgumentOutOfRangeException(nameof(settings));
         if (settings.MaximumConcurrentDownloads is < 1 or > 3)
             throw new ArgumentOutOfRangeException(nameof(settings));
+        if (NormalizeCapture(settings.FileCapture) is not { } capture)
+            throw new ArgumentException("文件接管设置无效。", nameof(settings));
 
         var directory = IsDownloadsDirectoryOverridden
             ? Current.DownloadsDirectory : NormalizeDirectory(settings.DownloadsDirectory);
@@ -55,7 +64,8 @@ public sealed class SavePopSettingsStore
         var next = new Preferences(
             IsDownloadsDirectoryOverridden ? saved.DownloadsDirectory
                 : string.Equals(directory, DefaultDownloadsDirectory, StringComparison.OrdinalIgnoreCase) ? null : directory,
-            settings.MaximumVideoHeight, settings.CheckUpdatesAutomatically, settings.MaximumConcurrentDownloads);
+            settings.MaximumVideoHeight, settings.CheckUpdatesAutomatically, settings.MaximumConcurrentDownloads)
+        { FileCapture = capture };
         if (next == saved && !protectOriginal)
             return;
 
@@ -97,20 +107,23 @@ public sealed class SavePopSettingsStore
                 try { directory = NormalizeDirectory(stored); }
                 catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException) { }
             }
+            var capture = NormalizeCapture(preferences.FileCapture);
             var valid = preferences with
             {
+                FileCapture = capture ?? new(false),
                 DownloadsDirectory = directory,
                 MaximumVideoHeight = preferences.MaximumVideoHeight is 720 or 1080
                     ? preferences.MaximumVideoHeight : null,
                 MaximumConcurrentDownloads = preferences.MaximumConcurrentDownloads is >= 1 and <= 3
                     ? preferences.MaximumConcurrentDownloads : 1
             };
-            if (valid.MaximumConcurrentDownloads != preferences.MaximumConcurrentDownloads ||
+            if (capture is null || valid.MaximumConcurrentDownloads != preferences.MaximumConcurrentDownloads ||
                 valid.MaximumVideoHeight != preferences.MaximumVideoHeight ||
                 directory is null && preferences.DownloadsDirectory is not null)
             {
                 protectOriginal = true;
-                LoadWarning = "部分设置无效，已暂用默认值。请核对下载位置和画质。";
+                LoadWarning = capture is null ? "文件接管规则无效，已暂停接管。请检查设置。" :
+                    "部分设置无效，已暂用默认值。请核对下载位置和画质。";
             }
             return valid;
         }
@@ -119,13 +132,17 @@ public sealed class SavePopSettingsStore
         {
             protectOriginal = true;
             LoadWarning = "无法读取原设置，已暂停自动检查更新。请核对下载位置，保存时会备份原文件。";
-            return new Preferences(CheckUpdatesAutomatically: false);
+            return new Preferences(CheckUpdatesAutomatically: false) { FileCapture = new(false) };
         }
     }
 
     private SavePopSettings EffectiveSettings(Preferences preferences) => new(
         directoryOverride ?? preferences.DownloadsDirectory ?? DefaultDownloadsDirectory,
-        preferences.MaximumVideoHeight, preferences.CheckUpdatesAutomatically, preferences.MaximumConcurrentDownloads);
+        preferences.MaximumVideoHeight, preferences.CheckUpdatesAutomatically, preferences.MaximumConcurrentDownloads)
+    { FileCapture = preferences.FileCapture };
+
+    private static FileCaptureRules? NormalizeCapture(FileCaptureRules? capture) => capture is null ? null :
+        FileCaptureRules.Parse(capture.Enabled, capture.Extensions, capture.Sites, out _);
 
     private static string NormalizeDirectory(string directory)
     {

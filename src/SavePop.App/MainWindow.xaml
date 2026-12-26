@@ -28,6 +28,38 @@
             <Setter Property="BorderThickness" Value="0,0,0,1" />
             <Setter Property="Padding" Value="0,18" />
         </Style>
+        <Style x:Key="CaptureFormat" TargetType="CheckBox">
+            <Setter Property="FocusVisualStyle" Value="{StaticResource FocusRing}" />
+            <Setter Property="Foreground" Value="{StaticResource Muted}" />
+            <Setter Property="Margin" Value="0,0,7,7" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <Border x:Name="Box" CornerRadius="7" Background="{StaticResource Subtle}"
+                                Padding="7,5" BorderThickness="1" BorderBrush="{StaticResource Rule}" Width="80">
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                                <TextBlock x:Name="Tick" FontFamily="{StaticResource Symbols}" FontSize="12"
+                                           Text="&#xE73E;" Margin="0,0,5,0" VerticalAlignment="Center" Visibility="Collapsed"/>
+                                <ContentPresenter VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Tick" Property="Visibility" Value="Visible" />
+                                <Setter TargetName="Box" Property="Background" Value="{StaticResource Tint}" />
+                                <Setter Property="Foreground" Value="{StaticResource Accent}" />
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource Accent}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
         <Style x:Key="SettingsSwitch" TargetType="CheckBox">
             <Setter Property="Width" Value="38" />
             <Setter Property="Height" Value="22" />
@@ -442,6 +474,39 @@
                                 <ComboBoxItem Content="3 项" />
                             </ComboBox>
                         </Grid>
+                    </Border>
+                    <Border Style="{StaticResource SettingsSection}">
+                        <StackPanel>
+                            <DockPanel>
+                                <CheckBox x:Name="CaptureSwitch" DockPanel.Dock="Right"
+                                          Style="{StaticResource SettingsSwitch}" VerticalAlignment="Center"
+                                          AutomationProperties.Name="接管 Edge 文件下载" Margin="12,0,0,0"
+                                          Checked="ChangeCaptureSwitch" Unchecked="ChangeCaptureSwitch" />
+                                <TextBlock Text="接管 Edge 文件下载" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock Text="首次使用请在 Edge 的 SavePop 菜单中授权。按住 Shift 点击下载链接可临时交给 Edge。"
+                                       TextWrapping="Wrap" Foreground="{StaticResource Muted}" FontSize="13" Margin="0,4,0,0" />
+                            <StackPanel Visibility="{Binding IsChecked, ElementName=CaptureSwitch, Converter={StaticResource BoolVis}}">
+                                <TextBlock x:Name="CaptureSummary" Margin="0,14,0,8" TextWrapping="Wrap" FontSize="13"
+                                           FontWeight="SemiBold" AutomationProperties.LiveSetting="Polite" />
+                                <WrapPanel x:Name="CaptureFormats" AutomationProperties.Name="监听的文件格式" />
+                                <TextBlock Text="其他格式（用空格分隔，例如 DMG TAR）" Foreground="{StaticResource Muted}"
+                                           FontSize="13" Margin="0,5,0,5" TextWrapping="Wrap" />
+                                <TextBox x:Name="CaptureCustom" AutomationProperties.Name="其他文件后缀" MaxLength="1024"
+                                         Padding="9,6" FontSize="13" KeyDown="CaptureInputKeyDown" TextChanged="CaptureInputChanged" />
+                                <TextBlock Text="仅限以下域名及子域名（留空表示所有网站）" TextWrapping="Wrap"
+                                           FontSize="13" Foreground="{StaticResource Muted}" Margin="0,10,0,5" />
+                                <TextBox x:Name="CaptureSites" AutomationProperties.Name="允许接管的网站域名" MaxLength="4096"
+                                         Padding="9,6" FontSize="13" KeyDown="CaptureInputKeyDown" TextChanged="CaptureInputChanged" />
+                                <DockPanel Margin="0,10,0,0">
+                                    <Button x:Name="ApplyCaptureButton" DockPanel.Dock="Right" Style="{StaticResource ActionButton}"
+                                            Content="应用" AutomationProperties.Name="应用文件格式和网站" Click="ApplyCaptureInput"
+                                            Background="{StaticResource Tint}" Foreground="{StaticResource Accent}" />
+                                    <TextBlock x:Name="CaptureFeedback" TextWrapping="Wrap" FontSize="13" Margin="0,0,10,0"
+                                               VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
+                                </DockPanel>
+                            </StackPanel>
+                        </StackPanel>
                     </Border>
                     <Border Style="{StaticResource SettingsSection}" BorderThickness="0">
                         <StackPanel>

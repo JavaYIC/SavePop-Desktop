@@ -50,6 +50,7 @@ internal static partial class DesktopChecks
         File.WriteAllText(path, "{");
         var store = new SavePopSettingsStore(run, media);
         Check(store.LoadWarning != null && !store.Current.CheckUpdatesAutomatically, "damaged settings warning");
+        Check(!store.Current.FileCapture.Enabled, "unreadable settings disable file handoff");
         store.Save(new(Path.Combine(run, "custom"), CheckUpdatesAutomatically: false));
         Check(File.ReadAllText(Directory.GetFiles(run, "settings.json.*.bak").Single()) == "{", "settings preserved");
         var time = DateTimeOffset.UtcNow.AddHours(-2);
@@ -174,6 +175,11 @@ internal static partial class DesktopChecks
                 Check(!list.IsVisible && !search.IsVisible && Fits(upgrade, window) && Fits(Get<ComboBox>("VideoQualityBox"), window) &&
                     Fits(Get<ComboBox>("DownloadConcurrencyBox"), window), $"settings layout {width}");
                 Render(window, Path.Combine(run, $"settings-{width}.png"));
+                var chips = Get<WrapPanel>("CaptureFormats").Children.OfType<CheckBox>().ToArray();
+                Check(chips.Length == 14 && chips.Count(box => box.IsChecked == true) == 5 &&
+                    chips.All(box => Fits(box, window) && AutomationProperties.GetName(box).Length > 0) &&
+                    Fits(Get<TextBox>("CaptureCustom"), window) && Fits(Get<TextBox>("CaptureSites"), window) &&
+                    Fits(Get<Button>("ApplyCaptureButton"), window), $"file capture controls and five defaults fit {width}");
                 if (width == 700)
                 {
                     var pane = Get<ScrollViewer>("SettingsPane");
@@ -251,6 +257,29 @@ internal static partial class DesktopChecks
             Click(Get<Button>("ResetDownloadsButton"));
             Check(new SavePopSettingsStore(run, media).Current == new SavePopSettings(media, 720, false, 2),
                 "folder reset, quality and concurrency persist");
+            var capture = Get<CheckBox>("CaptureSwitch");
+            var formats = Get<WrapPanel>("CaptureFormats").Children.OfType<CheckBox>().ToArray();
+            var custom = Get<TextBox>("CaptureCustom");
+            var sites = Get<TextBox>("CaptureSites");
+            var apply = Get<Button>("ApplyCaptureButton");
+            custom.Text = ".dmg，TAR,tar";
+            formats.Single(box => (string)box.Tag == "exe").IsChecked = false;
+            Check(!FileCaptureRules.Read(run).Extensions.Contains("exe") && custom.Text == ".dmg，TAR,tar",
+                "toggling a common format applies immediately without destroying a draft");
+            sites.Text = "https://wrong.example/test";
+            Click(apply);
+            Check(apply.IsEnabled && FileCaptureRules.Read(run).Sites == "" && Get<TextBlock>("CaptureFeedback").Text.Contains("域名"),
+                "reject invalid website and retain the saved filters");
+            sites.Text = "Example.COM";
+            Click(apply);
+            var savedRules = new SavePopSettingsStore(run, media).Current.FileCapture;
+            Check(!apply.IsEnabled && savedRules == new FileCaptureRules(true, "zip rar 7z pdf dmg tar", "example.com") &&
+                FileCaptureRules.Read(run) == savedRules, "custom suffixes and site list persist in the shared settings");
+            capture.IsChecked = false;
+            Check(FileCaptureRules.Read(run) == (savedRules with { Enabled = false }), "switch off and retain the chosen formats");
+            capture.IsChecked = true;
+            Check(FileCaptureRules.Read(run) == savedRules && store.Current.MaximumConcurrentDownloads == 2 &&
+                store.Current.MaximumVideoHeight == 720, "file settings and media preferences are independent");
             Get<RadioButton>("CompletedSection").IsChecked = true;
             Check(list.Items.Count == 2, "completed filter");
             search.Text = "TOKYO";
