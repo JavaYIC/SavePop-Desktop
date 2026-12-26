@@ -43,6 +43,13 @@
       <button type="button" data-format="original" title="保留音频编码，不转码" disabled>原始音轨</button>
     </div>
   </section>
+  <section id="capture" hidden>
+    <label for="allowDownloads">
+      <span>允许接管文件下载</span>
+      <input id="allowDownloads" type="checkbox" role="switch" disabled aria-describedby="captureHint" />
+    </label>
+    <p id="captureHint" role="status">监听格式可在 SavePop 的设置中选择。</p>
+  </section>
   <footer id="site" hidden>
     <label for="hideFloating">
       <span>隐藏本站悬浮按钮<small id="siteHost" dir="ltr"></small></span>

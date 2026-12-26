@@ -1,0 +1,208 @@
+"use strict";
+
+(() => {
+  // A trusted Shift-click opts out once. Never intercept page clicks or send a
+  // media request from this script. Strip query strings before leaving the tab.
+  if (typeof document !== "undefined") {
+    function bypass(event) {
+      if (!event.isTrusted || !event.shiftKey || !chrome.runtime?.id) return;
+      const anchor = event.composedPath().find(node => node?.localName === "a");
+      const target = SavePopMedia.webUrl(anchor?.href);
+      chrome.runtime.sendMessage({ action: "file-bypass", path: target ? target.origin + target.pathname : "" })
+        .catch(() => {});
+    }
+    document.addEventListener("click", bypass, true);
+    document.addEventListener("auxclick", bypass, true);
+    return;
+  }
+
+  const pending = new Map();
+  const busy = new Set();
+  const keyFor = id => "handoff:" + id;
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  let skip;
+  chrome.runtime.onMessage.addListener((message, sender) => {
+    if (sender.id !== chrome.runtime.id || !sender.tab || message?.action !== "file-bypass") return false;
+    const origin = SavePopMedia.webUrl(sender.url)?.origin;
+    if (origin) skip = { origin, path: SavePopMedia.webUrl(message.path)?.href, until: Date.now() + 6000 };
+    return false;
+  });
+
+  function bypassed(item) {
+    if (!skip || skip.until < Date.now()) return false;
+    const pathMatch = [item.url, item.finalUrl].some(value => {
+      const url = SavePopMedia.webUrl(value);
+      return url && url.origin + url.pathname === skip.path;
+    });
+    if (!pathMatch && (skip.path || SavePopMedia.webUrl(item.referrer)?.origin !== skip.origin)) return false;
+    skip = undefined;
+    return true;
+  }
+
+  function candidate(item) {
+    if (!item || !Number.isInteger(item.id) || !item.startTime || item.state !== "in_progress" ||
+        item.paused || item.incognito || item.byExtensionId || item.danger !== "safe") return null;
+    const original = SavePopMedia.webUrl(item.url);
+    const url = SavePopMedia.webUrl(item.finalUrl || item.url);
+    if (!original || !url) return null;
+    const site = (SavePopMedia.webUrl(item.referrer) || original).hostname.toLowerCase().replace(/\.$/, "");
+    const name = item.filename?.split(/[\\/]/).pop();
+    const suffix = name?.match(/^.+\.([A-Za-z0-9]{1,16})$/)?.[1].toLowerCase();
+    if (!site || !suffix || name.length > 200 || name.startsWith(".") || /[:\u0000-\u001f]/.test(name)) return null;
+    const bytes = Number.isSafeInteger(item.totalBytes) && item.totalBytes > 0 ? item.totalBytes : 0;
+    return { url: url.href, suffix, file: { name, bytes, site } };
+  }
+
+  function accepts(rules, entry) {
+    if (!rules?.enabled || !entry || typeof rules.extensions !== "string" || typeof rules.sites !== "string" ||
+        !rules.extensions.split(" ").includes(entry.suffix)) return false;
+    const site = entry.file.site;
+    return !rules.sites || rules.sites.split(" ").some(domain => site === domain || site.endsWith("." + domain));
+  }
+
+  async function current(job) {
+    const [item] = await chrome.downloads.search({ id: job.id });
+    return item?.startTime === job.startTime ? item : null;
+  }
+
+  // Serialize requests on a single native port. A long transfer does not spawn
+  // a new host process on every poll. SavePop replies only with an opaque state.
+  function exchange(port, message) {
+    return new Promise((resolve, reject) => {
+      const close = () => {
+        clearTimeout(timer);
+        port.onMessage.removeListener(reply);
+        port.onDisconnect.removeListener(disconnected);
+      };
+      const reply = value => { close(); resolve(value); };
+      const disconnected = () => {
+        void chrome.runtime.lastError;
+        close();
+        reject(new Error("Native host disconnected"));
+      };
+      const timer = setTimeout(disconnected, message.action === "file" ? 15000 : 5000);
+      port.onMessage.addListener(reply);
+      port.onDisconnect.addListener(disconnected);
+      try { port.postMessage(message); } catch { disconnected(); }
+    });
+  }
+
+  async function watch(job, entry) {
+    const port = chrome.runtime.connectNative(host);
+    const status = { action: "file-status", transferId: job.transferId };
+    try {
+      let message = entry ? { action: "file", transferId: job.transferId, url: entry.url, file: entry.file } : status;
+      while (true) {
+        const response = await exchange(port, message);
+        if (!response?.ok) return "failed";
+        if (response.fileState !== "running") return response.fileState;
+        await delay(1250);
+        const item = await current(job);
+        if (!item || item.state !== "in_progress" || !item.paused || item.danger !== "safe") {
+          await exchange(port, { action: "file-abort", transferId: job.transferId });
+          return "released";
+        }
+        message = status;
+      }
+    } finally {
+      port.disconnect();
+    }
+  }
+
+  async function settle(job, state) {
+    const item = await current(job);
+    if (item?.state === "in_progress" && item.paused && item.danger === "safe" && state !== "released") {
+      if (state === "completed" || state === "canceled") await chrome.downloads.cancel(job.id);
+      else await chrome.downloads.resume(job.id);
+    }
+    await chrome.storage.local.remove(keyFor(job.id));
+  }
+
+  async function monitor(job, entry) {
+    let state;
+    try {
+      state = await watch(job, entry);
+    } catch {
+      // A lost acknowledgement can follow successful admission. Query the same
+      // transfer once, never submit the URL twice.
+      try { state = await watch(job); } catch { state = "failed"; }
+    }
+    await settle(job, state);
+  }
+
+  async function start(item) {
+    if (!candidate(item) || bypassed(item)) return;
+    const policy = await chrome.runtime.sendNativeMessage(host, { action: "file-rules" });
+    if (!policy?.ok || !accepts(policy.fileRules, candidate(item))) return;
+    const job = { id: item.id, startTime: item.startTime, transferId: crypto.randomUUID() };
+    const latest = await current(job);
+    const entry = candidate(latest);
+    if (!accepts(policy.fileRules, entry) || bypassed(latest)) return;
+    // No download URLs, headers or filesystem paths in extension storage.
+    await chrome.storage.local.set({ [keyFor(job.id)]: job });
+    try {
+      await chrome.downloads.pause(job.id);
+    } catch {
+      await chrome.storage.local.remove(keyFor(job.id));
+      return;
+    }
+    const paused = await current(job);
+    const confirmed = paused?.paused && candidate({ ...paused, paused: false });
+    if (!confirmed || confirmed.url !== entry.url || confirmed.file.name !== entry.file.name ||
+        !accepts(policy.fileRules, confirmed)) return settle(job, "failed");
+    await monitor(job, confirmed);
+  }
+
+  function run(id, work) {
+    if (busy.has(id)) return;
+    busy.add(id);
+    requests++;
+    // Before pause, errors leave Edge untouched. Once paused the durable marker
+    // lets the startup/alarm handler reconcile the task if Edge was interrupted.
+    work().catch(() => {}).finally(() => { busy.delete(id); requests--; });
+  }
+
+  async function recover() {
+    if (!chrome.downloads || !await chrome.permissions.contains({ permissions: ["downloads"] })) return;
+    for (const [key, job] of Object.entries(await chrome.storage.local.get(null))) {
+      if (!key.startsWith("handoff:") || !Number.isInteger(job?.id) || key !== keyFor(job.id) ||
+          !job.startTime || typeof job.transferId !== "string") continue;
+      run(job.id, () => monitor(job));
+    }
+  }
+
+  function created(item) {
+    if (item.state !== "in_progress" || item.incognito || item.byExtensionId || item.paused) return;
+    // Chromium often supplies the path in onChanged. Only track newly created
+    // downloads, not a pre-existing item the user happened to resume.
+    if (item.filename) run(item.id, () => start(item));
+    else {
+      pending.set(item.id, item.startTime);
+      setTimeout(() => pending.delete(item.id), 60000);
+    }
+  }
+
+  function changed(change) {
+    if (!pending.has(change.id)) return;
+    if (change.state && change.state.current !== "in_progress") return void pending.delete(change.id);
+    if (!change.filename?.current) return;
+    const startTime = pending.get(change.id);
+    pending.delete(change.id);
+    run(change.id, async () => start(await current({ id: change.id, startTime })));
+  }
+
+  function install() {
+    const api = chrome.downloads;
+    if (!api) return;
+    if (!api.onCreated.hasListener(created)) api.onCreated.addListener(created);
+    if (!api.onChanged.hasListener(changed)) api.onChanged.addListener(changed);
+    recover().catch(() => {});
+  }
+  chrome.permissions.onAdded.addListener(permission => {
+    if (permission.permissions?.includes("downloads")) install();
+  });
+  chrome.alarms.onAlarm.addListener(alarm => {
+    if (alarm.name === updateAlarm) recover().catch(() => {});
+  });
+  install();
+})();

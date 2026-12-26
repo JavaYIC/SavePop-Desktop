@@ -1,0 +1,154 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import vm from "node:vm";
+
+const load = name => readFile(new URL("../extension/" + name, import.meta.url), "utf8");
+const [script, targets, manifest] = await Promise.all(["file-handoff.js", "media-target.js", "manifest.json"].map(load));
+const defaults = { enabled: true, extensions: "exe zip rar 7z pdf", sites: "" };
+const sample = { id: 20, filename: "C:\\Edge\\setup.EXE", state: "in_progress", startTime: "2026-01-01T00:00:00Z",
+  paused: false, url: "https://example.org/setup", finalUrl: "https://cdn.example.org/dl?test=ephemeral",
+  referrer: "https://www.example.org/download", danger: "safe", totalBytes: 12345 };
+
+function signal() {
+  const listeners = new Set();
+  return {
+    addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn),
+    hasListener: fn => listeners.has(fn), send: (...args) => listeners.forEach(fn => fn(...args))
+  };
+}
+
+async function browser({ change = {}, rules = defaults, finish = "completed", initial = {}, pauseError = false,
+  during, permission = true, lost = false } = {}) {
+  const item = { ...sample, ...change };
+  const sent = [], actions = [], records = [];
+  const store = { ...initial };
+  const downloads = {
+    onCreated: signal(), onChanged: signal(), search: async () => [{ ...item }],
+    pause: async () => { if (pauseError) throw new Error("finished"); actions.push("pause"); item.paused = true; },
+    resume: async () => { actions.push("resume"); item.paused = false; },
+    cancel: async () => { actions.push("cancel"); item.state = "interrupted"; }
+  };
+  const chrome = {
+    storage: { local: {
+      get: async () => ({ ...store }), remove: async key => { delete store[key]; },
+      set: async value => { Object.assign(store, value); records.push(JSON.stringify(value)); }
+    } },
+    alarms: { onAlarm: signal() },
+    permissions: { contains: async () => permission, onAdded: signal() },
+    downloads: permission ? downloads : undefined,
+    runtime: {
+      id: "extension", onMessage: signal(),
+      sendNativeMessage: async (_, request) => { sent.push(request); return { ok: true, fileRules: rules }; },
+      connectNative() {
+        const onMessage = signal(), onDisconnect = signal();
+        return {
+          onMessage, onDisconnect, disconnect() {},
+          postMessage(request) {
+            sent.push(request);
+            queueMicrotask(() => {
+              if (request.action === "file") {
+                during?.(item);
+                if (lost) return onDisconnect.send();
+                onMessage.send({ ok: true, fileState: "running" });
+              } else onMessage.send({ ok: true, fileState: finish });
+            });
+          }
+        };
+      }
+    }
+  };
+  const env = { chrome, requests: 0, URL, crypto, host: "test", updateAlarm: "update",
+    setTimeout(fn, delay) { if (delay === 1250) queueMicrotask(fn); }, clearTimeout() {} };
+  vm.runInNewContext(targets, env);
+  vm.runInNewContext(script, env);
+  await setImmediate();
+  return { actions, sent, records, item, env, store, downloads,
+    async start() { downloads.onCreated.send({ ...item }); await setImmediate(); assert.equal(env.requests, 0); } };
+}
+
+test("download management is opt-in, video scripts and permissions remain independent", async () => {
+  const config = JSON.parse(manifest);
+  assert.deepEqual(config.optional_permissions, ["downloads"]);
+  assert.ok(!config.permissions.includes("downloads") && config.content_scripts[0].js.includes("floating.js"));
+  const view = await browser({ permission: false });
+  await view.start();
+  assert.deepEqual(view.sent, []);
+  view.env.chrome.downloads = view.downloads;
+  view.env.chrome.permissions.onAdded.send({ permissions: ["downloads"] });
+  await view.start();
+  assert.deepEqual(view.actions, ["pause", "cancel"]);
+});
+
+test("late filename yields one transfer with a leaf name and no persisted URL or local path", async () => {
+  const view = await browser({ change: { filename: "" }, rules: { ...defaults, sites: "example.org" } });
+  await view.start();
+  assert.deepEqual(view.actions, []);
+  view.item.filename = sample.filename;
+  for (let n = 0; n < 2; n++) view.downloads.onChanged.send({ id: sample.id, filename: { current: sample.filename } });
+  await setImmediate();
+  assert.deepEqual(view.actions, ["pause", "cancel"]);
+  assert.deepEqual(view.sent.map(m => m.action), ["file-rules", "file", "file-status"]);
+  const [, request, status] = view.sent;
+  assert.equal(request.url, sample.finalUrl);
+  assert.deepEqual({ ...request.file }, { site: "www.example.org", name: "setup.EXE", bytes: 12345 });
+  assert.equal(status.transferId, request.transferId);
+  assert.doesNotMatch(view.records[0], /https|ephemeral|Edge|EXE/);
+  assert.deepEqual(view.store, {});
+});
+
+test("unselected types and sites, unsafe or private downloads and unsupported schemes stay in Edge", async () => {
+  for (const change of [{ filename: "book.docx" }, { incognito: true }, { byExtensionId: "other" },
+    { danger: "dangerous" }, { danger: "uncommon" }, { paused: true }, { state: "complete" }, { url: "blob:https://example.org/x" },
+    { finalUrl: "https://me@example.org/file" }, { referrer: "https://notexample.org/" }]) {
+    const view = await browser({ change, rules: { ...defaults, sites: "example.org" } });
+    await view.start();
+    assert.deepEqual(view.actions, []);
+    assert.ok(view.sent.every(request => !request.url));
+  }
+  for (const options of [{ rules: null }, { rules: { ...defaults, enabled: false } },
+    { rules: { ...defaults, extensions: "" } }, { pauseError: true }]) {
+    const view = await browser(options);
+    await view.start();
+    assert.deepEqual(view.actions, []);
+    assert.deepEqual(view.store, {});
+  }
+});
+
+test("Shift opts out once for the clicked link; page messages cannot queue a file", async () => {
+  const view = await browser();
+  const sender = { id: "extension", tab: { id: 4 }, url: sample.referrer };
+  const signal = view.env.chrome.runtime.onMessage;
+  signal.send({ action: "file", url: sample.url }, sender);
+  signal.send({ action: "file-bypass", path: sample.url }, sender);
+  await view.start();
+  assert.deepEqual(view.sent, []);
+  await view.start();
+  assert.deepEqual(view.actions, ["pause", "cancel"]);
+});
+
+test("desktop failure, deliberate cancellation and manual Edge resume are distinguished", async () => {
+  for (const finish of ["failed", "missing", "canceled"]) {
+    const view = await browser({ finish });
+    await view.start();
+    assert.deepEqual(view.actions, ["pause", finish === "canceled" ? "cancel" : "resume"]);
+  }
+  const view = await browser({ during(item) { item.paused = false; } });
+  await view.start();
+  assert.equal(view.sent.at(-1).action, "file-abort");
+  assert.deepEqual(view.actions, ["pause"]);
+});
+
+test("lost acknowledgement and a worker restart reconcile the same task without resubmission", async () => {
+  const view = await browser({ lost: true });
+  await view.start();
+  assert.deepEqual(view.sent.map(m => m.action), ["file-rules", "file", "file-status"]);
+  const initial = JSON.parse(view.records[0]);
+  const restored = await browser({ initial, change: { paused: true }, finish: "missing" });
+  assert.deepEqual(restored.actions, ["resume"]);
+  assert.equal(restored.sent[0].action, "file-status");
+  assert.deepEqual(restored.store, {});
+  const replaced = await browser({ initial, change: { startTime: "new", paused: true } });
+  assert.deepEqual(replaced.actions, []);
+});

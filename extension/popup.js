@@ -241,4 +241,57 @@ for (const button of audioButtons) {
   button.addEventListener("click", event => send(event, button, button.dataset.format));
 }
 
+async function setupFilePermission() {
+  if (!chrome.permissions?.contains) return;
+  const permission = { permissions: ["downloads"] };
+  const toggle = document.getElementById("allowDownloads");
+  const hint = document.getElementById("captureHint");
+  const update = async () => {
+    toggle.checked = await chrome.permissions.contains(permission);
+    hint.textContent = "授权后仅接管桌面设置中选中的格式。";
+    if (!toggle.checked) return;
+    try {
+      const reply = await chrome.runtime.sendNativeMessage("com.savepop.download", { action: "file-rules" });
+      const rules = reply?.fileRules;
+      if (!reply?.ok || !rules) throw new Error();
+      const types = rules.extensions.split(" ").filter(Boolean);
+      hint.textContent = !rules.enabled ? "桌面端已暂停接管，可在设置中开启。" :
+        !types.length ? "尚未选择格式，请在桌面设置中勾选。" :
+        "监听 " + types.slice(0, 5).join("、").toUpperCase() +
+        (types.length > 5 ? " 等 " + types.length + " 种格式" : "") +
+        (rules.sites ? "，仅限指定网站。" : "。") + "按住 Shift 点击可跳过。";
+    } catch {
+      hint.textContent = "桌面端未就绪，文件仍由 Edge 下载。";
+    }
+  };
+  await update();
+  document.getElementById("capture").hidden = false;
+  toggle.disabled = false;
+  toggle.addEventListener("change", async event => {
+    if (!event.isTrusted) return;
+    toggle.disabled = true;
+    try {
+      if (toggle.checked) {
+        // Permission requests must start directly in the user's click handler.
+        await chrome.permissions.request(permission);
+      } else {
+        const saved = await chrome.storage.local.get(null);
+        if (Object.keys(saved).some(key => key.startsWith("handoff:"))) {
+          toggle.checked = true;
+          hint.textContent = "正在接管文件，请在任务结束后关闭权限。";
+          return;
+        }
+        await chrome.permissions.remove(permission);
+      }
+      await update();
+    } catch {
+      toggle.checked = await chrome.permissions.contains(permission).catch(() => false);
+      hint.textContent = "未能更改下载权限，请检查 Edge 扩展设置。";
+    } finally {
+      toggle.disabled = false;
+    }
+  });
+}
+
+setupFilePermission().catch(() => { /* Video features stay available without download permission. */ });
 setup().catch(() => { statusMessage("无法读取视频，请重新打开扩展", "error"); });

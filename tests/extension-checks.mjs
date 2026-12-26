@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import vm from "node:vm";
+import "./file-handoff-tests.mjs";
 
 const load = name => readFile(new URL("../extension/" + name, import.meta.url), "utf8");
 const [targets, background, popup] = await Promise.all(["media-target.js", "background.js", "popup.js"].map(load));

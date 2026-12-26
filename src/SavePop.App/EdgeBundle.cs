@@ -53,7 +53,7 @@ internal static class EdgeBundle
             files.Add(relative, bytes);
         }
         var expected = assembly.GetName().Version!;
-        if (files.Count != 14 || !files.TryGetValue(Manifest, out var manifest) ||
+        if (files.Count != 15 || !files.ContainsKey("file-handoff.js") || !files.TryGetValue(Manifest, out var manifest) ||
             ReadVersion(manifest) != new Version(expected.Major, expected.Minor, expected.Build))
             throw new InvalidDataException("桌面端与内置扩展版本不一致。");
         return files;

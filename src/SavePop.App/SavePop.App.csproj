@@ -19,6 +19,7 @@
     <EmbeddedResource Include="../../extension/manifest.json" LogicalName="SavePop.Edge/manifest.json" />
     <EmbeddedResource Include="../../extension/NOTICE.txt" LogicalName="SavePop.Edge/NOTICE.txt" />
     <EmbeddedResource Include="../../extension/background.js" LogicalName="SavePop.Edge/background.js" />
+    <EmbeddedResource Include="../../extension/file-handoff.js" LogicalName="SavePop.Edge/file-handoff.js" />
     <EmbeddedResource Include="../../extension/media-target.js" LogicalName="SavePop.Edge/media-target.js" />
     <EmbeddedResource Include="../../extension/post-page.js" LogicalName="SavePop.Edge/post-page.js" />
     <EmbeddedResource Include="../../extension/floating.css" LogicalName="SavePop.Edge/floating.css" />
