@@ -256,6 +256,10 @@ async function setupFilePermission() {
     if (count) {
       const active = Object.values(await chrome.storage.session.get(keys));
       const updates = active.reduce((sum, job) => sum + (job.renewals || 0), 0);
+      if (active.some(job => job.waiting)) {
+        activity.textContent = "正在更新下载链接。如果进度停住，请在原下载页再点一次同一版本的下载按钮。";
+        return;
+      }
       activity.textContent = "SavePop 正在接管 " + count + " 个文件。" + (active.length
         ? "请保留原下载页，以便续传。" + (updates ? "已更新链接 " + updates + " 次。" : "")
         : "进度和取消操作请看桌面端。");

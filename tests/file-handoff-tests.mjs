@@ -201,6 +201,8 @@ test("only a trusted click on the exact Windows button authorizes the same docum
   assert.equal(sent.length, 0);
   for (const fn of listeners) fn({ ...event, isTrusted: true });
   assert.equal(sent.length, 1);
+  for (const fn of listeners) fn({ ...event, isTrusted: true });
+  assert.equal(sent[0].key, sent[1].key);
   const message = { action: "installer-refresh", key: sent[0].key };
   onMessage.send({ ...message, key: "stale" }, sender, () => {});
   onMessage.send(message, sender, () => {});
@@ -264,6 +266,28 @@ test("repeated renewals stay in a single transfer and stop if the page goes away
   assert.deepEqual(requests.filter(m => m.action === "file-renew").map(m => m.url),
     [original + "?next1", original + "?next2", undefined]);
   assert.deepEqual(view.store, {});
+});
+
+test("a replacement button needs a new click in the same document and keeps the next renewal bound", async () => {
+  let n = 0;
+  const view = await browser({ change: ticket, finish(m) {
+    return m.action === "file-status" ? (n < 2 ? "renew" : "completed") : "running";
+  } });
+  const { chrome } = view.env;
+  const keys = [];
+  chrome.runtime.onMessage.send(source, sender);
+  chrome.tabs = { async sendMessage(tab, message) {
+    keys.push(message.key);
+    if (++n === 1) {
+      chrome.runtime.onMessage.send({ ...source, key: "new-click" }, sender);
+      chrome.runtime.onMessage.send({ ...source, key: "unrelated" }, { ...sender, documentId: "different" });
+    }
+    view.downloads.onCreated.send({ ...sample, ...ticket, id: 20 + n, finalUrl: original + "?next" + n });
+    return n !== 1;
+  } };
+  await view.start();
+  assert.deepEqual(keys, [source.key, "new-click"]);
+  assert.deepEqual(view.actions, ["pause", "renewal", "renewal", "cancel"]);
 });
 
 test("turning off EXE capture stops an outstanding renewal before it can click anything", async () => {

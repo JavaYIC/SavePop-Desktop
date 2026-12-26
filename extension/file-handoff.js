@@ -33,7 +33,10 @@
         const button = event.composedPath().find(node => node?.localName === "button");
         const label = button?.getAttribute("aria-label");
         if (!installerName(label)) return;
-        original = { button, label, key: crypto.randomUUID() };
+        // A trusted click can also supply a ticket while Edge is holding the
+        // original job. Keep the binding when the exact button is clicked again.
+        if (original?.button !== button || original.label !== label)
+          original = { button, label, key: crypto.randomUUID() };
         chrome.runtime.sendMessage({ action: "installer-source", label, key: original.key }).catch(() => {});
       }, true);
       chrome.runtime.onMessage.addListener((message, sender, reply) => {
@@ -63,8 +66,15 @@
     if (sender.id !== chrome.runtime.id || !sender.tab) return false;
     if (message?.action === "installer-source" && sender.frameId === 0 && sender.documentId &&
         installerPage(sender.url) && installerName(message.label) && typeof message.key === "string") {
-      clicked = { tab: sender.tab.id, documentId: sender.documentId, key: message.key,
-        name: installerName(message.label), until: Date.now() + 30000 };
+      const name = installerName(message.label);
+      const current = renewals.get(name)?.source;
+      if (current && current.tab === sender.tab.id && current.documentId === sender.documentId) {
+        // The page may have re-rendered the button. Only a new trusted click
+        // in the original document can bind this job to its replacement.
+        current.key = message.key;
+      } else {
+        clicked = { tab: sender.tab.id, documentId: sender.documentId, key: message.key, name, until: Date.now() + 30000 };
+      }
       return false;
     }
     if (message?.action !== "file-bypass") return false;
@@ -122,18 +132,20 @@
     if (!policy?.ok || !accepts(policy.fileRules, entry)) return;
     let resolve, timer;
     const result = new Promise(done => { resolve = done; });
-    renewals.set(source.name, { entry, resolve });
+    renewals.set(source.name, { source, entry, resolve });
     try {
       const sent = await chrome.tabs.sendMessage(source.tab,
         { action: "installer-refresh", key: source.key }, { documentId: source.documentId });
-      if (!sent) return;
+      // If the button was replaced, leave a short window for a real click
+      // on the same version instead of guessing a different button.
+      if (sent !== true && sent !== false) return;
       timer = setTimeout(resolve, 60000);
       return await result;
     } catch {
       return;
     } finally {
       clearTimeout(timer);
-      renewals.delete(source.name);
+      if (renewals.get(source.name)?.resolve === resolve) renewals.delete(source.name);
     }
   }
 
@@ -213,6 +225,8 @@
             await exchange(port, { action: "file-abort", transferId: job.transferId });
             return reason;
           }
+          if (source && chrome.storage.session)
+            await chrome.storage.session.set({ [keyFor(job.id)]: { renewals: refreshed, waiting: true } });
           const url = await requestTicket(source, entry);
           message = { action: "file-renew", transferId: job.transferId };
           if (url) {
