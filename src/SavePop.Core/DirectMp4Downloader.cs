@@ -259,6 +259,9 @@ internal static class DirectMp4Downloader
                     denied.Restored = restored.Sum();
                 if (fatal is not null)
                     ExceptionDispatchInfo.Throw(fatal);
+                if (source.Media.File is not null && !rejected &&
+                    errors?.OfType<DownloadException>().FirstOrDefault() is { } interrupted)
+                    throw new DownloadException(interrupted.Message + " 已保留可用断点。");
                 return rejected ? RangeResult.Rejected : RangeResult.Interrupted;
             }
 
@@ -347,17 +350,29 @@ internal static class DirectMp4Downloader
         }
         try
         {
-            try
+            int stalled = 0;
+            for (int reconnects = 0; ; reconnects++)
             {
-                await ReceiveRangeAsync();
-            }
-            catch (DownloadException error) when (!error.RetryLater && position > start + restored
-                && position <= end && !token.IsCancellationRequested)
-            {
-                // A transient disconnect only needs the remaining bytes from this range.
-                // The new response still has to match the original validator and exact offsets.
-                await Task.Delay(250, token);
-                await ReceiveRangeAsync();
+                long before = position;
+                try
+                {
+                    await ReceiveRangeAsync();
+                    break;
+                }
+                catch (DownloadException error) when (!error.RetryLater && position <= end &&
+                    !token.IsCancellationRequested && (source.Media.File is not null ?
+                        reconnects < 32 : reconnects == 0 && position > before))
+                {
+                    // Some networks truncate long responses. A brief failure before
+                    // the first byte should not cancel the other seven healthy writers.
+                    // Reset the budget only after substantial, validated progress.
+                    if (source.Media.File is not null)
+                    {
+                        stalled = position - before >= CheckpointInterval ? 0 : stalled + 1;
+                        if (stalled > 2) throw;
+                    }
+                    await Task.Delay(stalled switch { 1 => 750, 2 => 2000, _ => 250 }, token);
+                }
             }
         }
         catch

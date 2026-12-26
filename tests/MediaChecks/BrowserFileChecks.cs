@@ -46,6 +46,15 @@ internal static class BrowserFileChecks
         int rangeCount = 0;
         const int prefix = 64 * 1024;
         var piece = bytes[..(3 * prefix)];
+        const int block = 4 * 1024 * 1024;
+        const int span = 2 * block + 4096;
+        byte[] large = new byte[span * 8];
+        bytes.CopyTo(large, 0);
+        large[block] = 0x7a;
+        large[2 * block] = 0x8c;
+        large[^1] = 0xff;
+        var starts = new List<int>();
+        int otherRanges = 0;
         int fullRestarts = 0, resumedAt = -1, renewed = 0;
         bool leaked = false;
         var serving = ServeAsync();
@@ -64,6 +73,12 @@ internal static class BrowserFileChecks
                     "download retains Windows Internet zone without recording a URL");
             check(File.ReadAllBytes(await Get("/whole", file with { Bytes = 0 })).SequenceEqual(bytes),
                 "non-range server with known response size delivers complete bytes");
+            string repeated = await Get("/multi-cut", file with { Name = "multi.zip", Bytes = large.Length });
+            using (var actual = File.OpenRead(repeated))
+                check(starts.SequenceEqual([0, block, block, block * 2]) && otherRanges == 7 &&
+                    System.Security.Cryptography.SHA256.HashData(actual)
+                    .SequenceEqual(System.Security.Cryptography.SHA256.HashData(large)),
+                    "two cuts and a transient 502 resume at exact offsets without restarting the seven healthy ranges");
             foreach (var (path, entry) in new[] {
                 ("/whole", file with { Bytes = bytes.Length + 1 }), ("/login", file with { Bytes = 0 }),
                 ("/redirect", file), ("/fake", file with { Name = "broken.exe", Bytes = 0 }) })
@@ -159,6 +174,7 @@ internal static class BrowserFileChecks
                 var body = path switch
                 {
                     "/renew" => piece,
+                    "/multi-cut" => large,
                     "/login" => "<html>sign in</html>"u8.ToArray(),
                     "/fake" => "MZ but this is not a PE image"u8.ToArray(),
                     _ => bytes
@@ -167,12 +183,24 @@ internal static class BrowserFileChecks
                 int from = 0, to = body.Length - 1;
                 bool cut = false;
                 if (path == "/renew" && range is null) fullRestarts++;
-                if (range is not null && path is "/range" or "/renew")
+                if (range is not null && path is "/range" or "/renew" or "/multi-cut")
                 {
                     from = int.Parse(range.Split('-')[0]);
                     to = int.Parse(range.Split('-')[1]);
                     if (to != 0) rangeCount++;
                     headers = $"206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {from}-{to}/{body.Length}\r\n";
+                    if (path == "/multi-cut" && to == span - 1)
+                    {
+                        starts.Add(from);
+                        cut = from < 2 * block;
+                        if (starts.Count == 2)
+                        {
+                            headers = "502 Bad Gateway\r\n";
+                            cut = false;
+                            to = from - 1;
+                        }
+                    }
+                    else if (path == "/multi-cut" && to > 0) otherRanges++;
                     if (path == "/renew")
                     {
                         string query = request.Split(' ')[1].Split('?')[1];
@@ -192,7 +220,8 @@ internal static class BrowserFileChecks
                 try
                 {
                     await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {headers}Connection: close\r\nContent-Length: {length}\r\n\r\n"), stop.Token);
-                    await stream.WriteAsync(body.AsMemory(from, cut ? prefix : length), stop.Token);
+                    int sent = !cut ? length : path == "/multi-cut" ? block : prefix;
+                    await stream.WriteAsync(body.AsMemory(from, sent), stop.Token);
                 }
                 catch (IOException) when (path is "/redirect" or "/whole" or "/renew") { }
             }
