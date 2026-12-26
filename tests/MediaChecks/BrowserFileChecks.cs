@@ -44,6 +44,9 @@ internal static class BrowserFileChecks
         server.Start();
         string origin = "http://127.0.0.1:" + ((IPEndPoint)server.LocalEndpoint).Port;
         int rangeCount = 0;
+        const int prefix = 64 * 1024;
+        var piece = bytes[..(3 * prefix)];
+        int fullRestarts = 0, resumedAt = -1, renewed = 0;
         bool leaked = false;
         var serving = ServeAsync();
         Task<string> Get(string path, BrowserFile entry) =>
@@ -69,6 +72,41 @@ internal static class BrowserFileChecks
                 catch (DownloadException) { check(true, "browser transfer rejected " + path); }
             }
             check(!leaked && !File.Exists(Path.Combine(output, "broken.exe")), "no cookies, referrer or invalid executable");
+            var temporary = new Uri(origin + "/renew?old");
+            var small = file with { Name = "fresh.zip", Bytes = piece.Length };
+            var jobId = Guid.NewGuid();
+            Uri Next(string query) => new(origin + "/renew?" + query);
+            check(!BrowserFileDownloader.SameResource(temporary, temporary) &&
+                !BrowserFileDownloader.SameResource(temporary, new Uri(origin + "/other?fresh")) &&
+                !BrowserFileDownloader.SameResource(temporary, new Uri("https://other.example/renew?fresh")),
+                "new download tickets must change the query only, never the server or the resource");
+            string refreshed = await BrowserFileDownloader.DownloadAsync(temporary, jobId, preferences, small, _ => { },
+                stop.Token, (expired, _) =>
+                {
+                    renewed++;
+                    check(expired == temporary, "the original expiring link is only provided to the in-memory callback");
+                    return Task.FromResult<Uri?>(Next("fresh"));
+                });
+            check(renewed == 1 && fullRestarts == 0 && resumedAt == prefix &&
+                File.ReadAllBytes(refreshed).SequenceEqual(piece),
+                "403 after a cut connection preserves the journal and only missing bytes resume with a matching ETag");
+            foreach (string query in new[] { "different", "ignored", "denied" })
+            {
+                var rejected = Guid.NewGuid();
+                int requests = 0;
+                try
+                {
+                    await BrowserFileDownloader.DownloadAsync(temporary, rejected, preferences, small, _ => { }, stop.Token,
+                        (_, _) => { requests++; return Task.FromResult<Uri?>(Next(query)); });
+                    throw new InvalidOperationException("invalid renewal succeeded: " + query);
+                }
+                catch (DownloadException)
+                {
+                    var directory = SavePopStorage.ExistingDirectWork(preferences, rejected);
+                    check(requests == 1 && directory is not null && Mp4ResumeCheckpoint.SavedBytes(directory) == prefix &&
+                        fullRestarts == 0, "a changed or unavailable renewal cannot consume the checkpoint or loop: " + query);
+                }
+            }
             await CheckBridge(output, origin, file, bytes, check, stop.Token);
         }
         finally
@@ -95,27 +133,43 @@ internal static class BrowserFileChecks
                 }
                 var body = path switch
                 {
+                    "/renew" => piece,
                     "/login" => "<html>sign in</html>"u8.ToArray(),
                     "/fake" => "MZ but this is not a PE image"u8.ToArray(),
                     _ => bytes
                 };
                 string headers = "200 OK\r\nSet-Cookie: ignored=1\r\n";
                 int from = 0, to = body.Length - 1;
-                if (range is not null && path == "/range")
+                bool cut = false;
+                if (path == "/renew" && range is null) fullRestarts++;
+                if (range is not null && path is "/range" or "/renew")
                 {
                     from = int.Parse(range.Split('-')[0]);
                     to = int.Parse(range.Split('-')[1]);
                     if (to != 0) rangeCount++;
                     headers = $"206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {from}-{to}/{body.Length}\r\n";
+                    if (path == "/renew")
+                    {
+                        string query = request.Split(' ')[1].Split('?')[1];
+                        if (query == "different") headers = headers.Replace("\"v1\"", "\"v2\"");
+                        if (query == "ignored") { headers = "200 OK\r\n"; to = body.Length - 1; }
+                        if (to > 0 && query == "fresh") resumedAt = from;
+                        if (to > 0 && query == "old" && from == 0) cut = true;
+                        else if (to > 0 && query is "old" or "denied")
+                        {
+                            headers = "403 Forbidden\r\n";
+                            to = from - 1;
+                        }
+                    }
                 }
                 if (path == "/redirect") headers = "302 Found\r\nLocation: /whole\r\n";
                 int length = to - from + 1;
                 try
                 {
                     await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {headers}Connection: close\r\nContent-Length: {length}\r\n\r\n"), stop.Token);
-                    await stream.WriteAsync(body.AsMemory(from, length), stop.Token);
+                    await stream.WriteAsync(body.AsMemory(from, cut ? prefix : length), stop.Token);
                 }
-                catch (IOException) when (path is "/redirect" or "/whole") { }
+                catch (IOException) when (path is "/redirect" or "/whole" or "/renew") { }
             }
         }
     }

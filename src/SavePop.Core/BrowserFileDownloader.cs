@@ -6,7 +6,8 @@ namespace SavePop.Core;
 internal static class BrowserFileDownloader
 {
     public static async Task<string> DownloadAsync(Uri source, Guid id, DownloadPreferences preferences,
-        BrowserFile file, Action<DownloadProgress> report, CancellationToken token)
+        BrowserFile file, Action<DownloadProgress> report, CancellationToken token,
+        Func<Uri, CancellationToken, Task<Uri?>>? renew = null)
     {
         if (id == Guid.Empty || !FileCaptureRules.ValidFile(file) || BridgeFrames.ReadSource(source.AbsoluteUri) is null)
             throw new DownloadException("浏览器提供的文件信息无效。");
@@ -20,8 +21,8 @@ internal static class BrowserFileDownloader
 
         try
         {
-            DirectMp4Downloader.CleanupWorkForRetry(work);
-            string path = await DirectMp4Downloader.TransferFileAsync(source, file, work, report, token);
+            File.Delete(Path.Combine(work, "payload.tmp"));
+            string path = await TransferAsync(source, file, work, report, token, renew);
             long bytes = new FileInfo(path).Length;
             string extension = Path.GetExtension(file.Name);
             if (bytes <= 0 || (file.Bytes > 0 && bytes != file.Bytes) ||
@@ -36,9 +37,42 @@ internal static class BrowserFileDownloader
         }
         finally
         {
-            DirectMp4Downloader.CleanupWorkForRetry(work);
+            // Do not sweep other files in this folder. The journal and its part survive interruptions.
+            try { File.Delete(Path.Combine(work, "payload.tmp")); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
             foreach (var path in new[] { work, job, scratch })
                 VideoDownloader.TryDeleteDirectory(path, recursive: false);
+        }
+    }
+
+    internal static bool SameResource(Uri expired, Uri fresh) =>
+        expired.Query.Length > 0 && fresh.Query.Length > 0 && expired.Query != fresh.Query &&
+        expired.GetLeftPart(UriPartial.Path) == fresh.GetLeftPart(UriPartial.Path) &&
+        BridgeFrames.ReadSource(fresh.AbsoluteUri) is not null;
+
+    private static async Task<string> TransferAsync(Uri source, BrowserFile file, string work,
+        Action<DownloadProgress> report, CancellationToken token, Func<Uri, CancellationToken, Task<Uri?>>? renew)
+    {
+        long previous = Mp4ResumeCheckpoint.SavedBytes(work);
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return await DirectMp4Downloader.TransferFileAsync(source, file, work, report, token, attempt > 0);
+            }
+            catch (DirectMp4Downloader.FileLinkRejectedException error)
+            {
+                token.ThrowIfCancellationRequested();
+                long saved = Mp4ResumeCheckpoint.SavedBytes(work);
+                // Only an admitted, progressing transfer can request a new link. Refuse
+                // authentication challenges, repeated failures, and cross-resource changes.
+                if (renew is null || error.Code == System.Net.HttpStatusCode.Unauthorized ||
+                    attempt >= 32 || source.Query.Length == 0 || saved <= previous ||
+                    file.Bytes <= saved || await renew(source, token) is not { } next || !SameResource(source, next))
+                    throw new DownloadException($"文件服务器拒绝了分段请求（HTTP {(int)error.Code}），请从原网页重新下载。");
+                previous = saved;
+                source = next;
+            }
         }
     }
 

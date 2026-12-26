@@ -33,7 +33,11 @@ internal sealed class Mp4ResumeCheckpoint
         Resuming = resuming;
     }
 
-    public static Mp4ResumeCheckpoint Open(string directory, string fingerprint, long length, int count)
+    public static long SavedBytes(string directory) =>
+        ReadState(directory)?.Prefixes.Sum(prefix => prefix?.Bytes ?? 0) ?? 0;
+
+    public static Mp4ResumeCheckpoint Open(string directory, string fingerprint, long length, int count,
+        bool requireMatch = false)
     {
         var saved = ReadState(directory);
         if (saved is not null && saved.Fingerprint == fingerprint && saved.Length == length &&
@@ -42,6 +46,8 @@ internal sealed class Mp4ResumeCheckpoint
             return new(directory, saved, resuming: true);
         }
 
+        if (requireMatch)
+            throw new DownloadException("文件版本或断点已变更，已停止续传。");
         Discard(directory);
         return new(directory, new State(CurrentSchema, fingerprint, length, new Prefix?[count]), resuming: false);
     }

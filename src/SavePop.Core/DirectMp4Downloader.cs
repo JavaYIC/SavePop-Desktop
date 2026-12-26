@@ -59,8 +59,8 @@ internal static class DirectMp4Downloader
     internal static void CleanupWorkForRetry(string work) => Mp4ResumeCheckpoint.CleanupWorkForRetry(work);
 
     internal static async Task<string> TransferFileAsync(Uri source, BrowserFile file, string work,
-        Action<DownloadProgress> report, CancellationToken token) =>
-        await TryTransferAsync(new(source, MaximumRanges, File: file), work, _ => { }, report, token)
+        Action<DownloadProgress> report, CancellationToken token, bool requireResume = false) =>
+        await TryTransferAsync(new(source, MaximumRanges, File: file, RequireResume: requireResume), work, _ => { }, report, token)
             ?? throw new DownloadException("下载内容与浏览器中的文件不符。");
 
     private static async Task<string?> TryTransferAsync(MediaSource source, string work,
@@ -72,6 +72,8 @@ internal static class DirectMp4Downloader
         {
             if (probe.StatusCode == HttpStatusCode.OK)
             {
+                if (source.RequireResume)
+                    throw new DownloadException("新链接不支持分段续传。");
                 if (keepCheckpoint)
                     Mp4ResumeCheckpoint.Discard(work);
                 return await SaveWholeAsync(probe, source, work, updateTitle, updateProgress, token);
@@ -81,6 +83,8 @@ internal static class DirectMp4Downloader
             {
                 if (!AcceptContent(probe, source))
                 {
+                    if (source.RequireResume)
+                        throw new DownloadException("新链接的文件大小或类型不符。");
                     if (keepCheckpoint)
                         Mp4ResumeCheckpoint.Discard(work);
                     return null;
@@ -102,11 +106,13 @@ internal static class DirectMp4Downloader
             }
         }
 
+        if (source.RequireResume && parallel?.Validator.EntityTag is null)
+            throw new DownloadException("无法核对新链接的文件版本。");
         if (parallel is not null)
         {
             int count = (int)Math.Clamp(parallel.Length / MinimumRangeSize, 1, source.Ranges);
             var checkpoint = keepCheckpoint
-                ? Mp4ResumeCheckpoint.Open(work, GetFingerprint(parallel, count), parallel.Length, count)
+                ? Mp4ResumeCheckpoint.Open(work, GetFingerprint(parallel, count), parallel.Length, count, source.RequireResume)
                 : null;
             string staging = checkpoint?.PartPath ?? Path.Combine(work, parallel.FileName + ".part");
             updateTitle(Path.GetFileNameWithoutExtension(parallel.FileName));
@@ -121,6 +127,9 @@ internal static class DirectMp4Downloader
                 return file;
             }
 
+            if (source.File is not null && (result == RangeResult.Interrupted || source.RequireResume))
+                throw new DownloadException(result == RangeResult.Interrupted ?
+                    "下载连接中断，已保留可用断点。" : "续传时文件版本或内容发生变化。");
             if (!keepCheckpoint)
                 File.Delete(staging);
             else if (result == RangeResult.Rejected)
@@ -142,7 +151,10 @@ internal static class DirectMp4Downloader
 
     private static string GetFingerprint(ParallelSource source, int count)
     {
-        var identity = FormattableString.Invariant($"{source.Media.Url.AbsoluteUri}\n{source.Url.AbsoluteUri}\n{source.Validator}\n{source.Length}\n{count}");
+        // A renewed query is usable only within this job, for the same resource and strong ETag.
+        var identity = source.Media.File is { } file && source.Validator.EntityTag is not null
+            ? FormattableString.Invariant($"file\n{source.Url.GetLeftPart(UriPartial.Path)}\n{file.Site}\n{file.Name}\n{source.Validator}\n{source.Length}\n{count}")
+            : FormattableString.Invariant($"{source.Media.Url.AbsoluteUri}\n{source.Url.AbsoluteUri}\n{source.Validator}\n{source.Length}\n{count}");
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
     }
 
@@ -278,6 +290,15 @@ internal static class DirectMp4Downloader
         {
             using var response = await SendAsync(source.Media, source.Url, new RangeHeaderValue(position, end),
                 source.Validator, token);
+            // A denied request says nothing about the bytes previously validated. Never
+            // invalidate them or retry an expired ticket as a full, unbounded GET.
+            if (source.Media.File is not null &&
+                response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.Gone)
+            {
+                if (response.Headers.RetryAfter is null && source.Validator.EntityTag is not null)
+                    throw new FileLinkRejectedException(response.StatusCode);
+                throw UnexpectedStatus(response);
+            }
             if ((int)response.StatusCode >= 500 ||
                 response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout)
             {
@@ -548,7 +569,7 @@ internal static class DirectMp4Downloader
             : new($"直链服务器没有返回完整文件（HTTP {(int)response.StatusCode}）。");
 
     private sealed record MediaSource(Uri Url, int Ranges, string? FileName = null, Uri? Referer = null,
-        string? UserAgent = null, BrowserFile? File = null);
+        string? UserAgent = null, BrowserFile? File = null, bool RequireResume = false);
 
     private sealed record ParallelSource(MediaSource Media, Uri Url, long Length,
         RangeConditionHeaderValue Validator, string FileName);
@@ -556,6 +577,10 @@ internal static class DirectMp4Downloader
     private enum RangeResult { Completed, Interrupted, Rejected }
 
     private sealed class RangeRejectedException : Exception;
+    internal sealed class FileLinkRejectedException(HttpStatusCode code) : Exception
+    {
+        public HttpStatusCode Code { get; } = code;
+    }
 
     private sealed class TransferProgress
     {
