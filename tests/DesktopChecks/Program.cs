@@ -123,6 +123,18 @@ internal static partial class DesktopChecks
             var silentRow = new DownloadRow(first with { Preferences = new DownloadPreferences(media) { VideoOnly = true } }, queue.Plugins);
             Check(!silentRow.CanExtractAudio && silentRow.Summary.Contains("仅视频") && silentRow.Matches("仅视频"),
                 "silent job labelled, searchable and cannot offer audio extraction");
+            var renewing = first with
+            {
+                Status = DownloadStatus.Preparing,
+                File = new SavePop.Protocol.BrowserFile("setup.exe", 1000, "example.com"),
+                Percent = 74,
+                Detail = "请回原页再点同一下载按钮"
+            };
+            var fileRow = new DownloadRow(renewing);
+            Check(fileRow.HasProgress && fileRow.StatusLabel == "续传中 74%" && fileRow.CanCancel &&
+                fileRow.Summary.Contains("请回原页"), "file renewal keeps the progress bar and the manual hint visible");
+            fileRow.Update(renewing with { Percent = null, Detail = null });
+            Check(!fileRow.HasProgress && fileRow.StatusLabel == "正在连接", "first file connection has no false progress");
             Check(ActionFor(failed.Id, "重试下载").IsVisible, "recoverable failure action");
             const string signInAction = "使用 YouTube 登录文件重试";
             Check(!ActionFor(failed.Id, signInAction).IsVisible, "ordinary failure hides YouTube sign-in");

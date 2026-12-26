@@ -39,7 +39,8 @@ internal static class BrowserFileChecks
         var bytes = archive.ToArray();
         file = file with { Bytes = bytes.Length };
         var preferences = new DownloadPreferences(output);
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        // Include the eight-second manual renewal hint in addition to the network checks.
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(28));
         using var server = new TcpListener(IPAddress.Loopback, 0);
         server.Start();
         string origin = "http://127.0.0.1:" + ((IPEndPoint)server.LocalEndpoint).Port;
@@ -293,8 +294,19 @@ internal static class BrowserFileChecks
                     !(await Send(next with { File = file })).Ok &&
                     !(await Send(next with { Url = origin + "/different?fresh" })).Ok,
                     "waiting bridge refuses reused, substituted, and cross-resource download tickets");
+                var waiting = queue.Snapshot().Single(x => x.Id == freshId);
+                check(waiting.Status == DownloadStatus.Preparing && waiting.Percent is > 33.3 and < 33.4 &&
+                    waiting.Detail == "正在通过 Edge 更新下载链接", "renewal starts with progress and no manual prompt");
                 if (cancel) await Send(tick with { Action = "file-abort" });
-                else check((await Send(next)).Ok && !(await Send(next)).Ok, "replacement is single-use");
+                else
+                {
+                    while (queue.Snapshot().Single(x => x.Id == freshId).Detail == waiting.Detail)
+                        await Task.Delay(50, token);
+                    var prompted = queue.Snapshot().Single(x => x.Id == freshId);
+                    check(prompted.Detail == "请回原页再点同一下载按钮" && prompted.Percent == waiting.Percent &&
+                        (await Send(tick)).FileState == "renew", "a slow page prompts for a click without losing progress or the renewal");
+                    check((await Send(next)).Ok && !(await Send(next)).Ok, "replacement is single-use");
+                }
                 do
                 {
                     await Task.Delay(20, token);

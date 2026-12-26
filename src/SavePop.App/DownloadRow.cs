@@ -22,7 +22,8 @@ public sealed class DownloadRow : INotifyPropertyChanged
     public string Title => state.Title;
     public DownloadStatus Status => state.Status;
     public double Percent => Math.Clamp(state.Percent ?? 0, 0, 100);
-    public bool HasProgress => Status == DownloadStatus.Downloading && state.Percent.HasValue;
+    private bool RenewingFile => Status == DownloadStatus.Preparing && state.File is not null && state.Percent.HasValue;
+    public bool HasProgress => RenewingFile || (Status == DownloadStatus.Downloading && state.Percent.HasValue);
     public string Error => HasError ? state.Detail ?? "请重试此任务" : "";
     public bool HasError => Status == DownloadStatus.Failed;
     public string? FilePath => state.FilePath;
@@ -115,7 +116,7 @@ public sealed class DownloadRow : INotifyPropertyChanged
     public string StatusLabel => Status switch
     {
         DownloadStatus.Queued => "等待下载",
-        DownloadStatus.Preparing when state.File is not null && state.Percent.HasValue => "更新链接",
+        DownloadStatus.Preparing when RenewingFile => $"续传中 {Percent:0}%",
         DownloadStatus.Preparing => state.File is null ? "正在解析" : "正在连接",
         DownloadStatus.Downloading when HasProgress => $"下载中 {Percent:0}%",
         DownloadStatus.Downloading => "下载中",

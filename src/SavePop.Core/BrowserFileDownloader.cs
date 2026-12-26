@@ -69,10 +69,19 @@ internal static class BrowserFileDownloader
                 long saved = Mp4ResumeCheckpoint.SavedBytes(work);
                 // Only an admitted, progressing transfer can request a new link. Refuse
                 // authentication challenges, repeated failures, and cross-resource changes.
+                DownloadException Rejected() =>
+                    new($"文件服务器拒绝了分段请求（HTTP {(int)error.Code}），请从原网页重新下载。");
                 if (renew is null || error.Code == System.Net.HttpStatusCode.Unauthorized ||
                     attempt >= 32 || source.Query.Length == 0 || saved <= Math.Max(previous, error.Restored) ||
-                    file.Bytes <= saved || await renew(source, token) is not { } next || !SameResource(source, next))
-                    throw new DownloadException($"文件服务器拒绝了分段请求（HTTP {(int)error.Code}），请从原网页重新下载。");
+                    file.Bytes <= saved)
+                    throw Rejected();
+
+                // A short response may have ended before the first throttled progress report.
+                // Show only the bytes that really made it into the resume journal.
+                report(new(DownloadStatus.Preparing, Math.Min(99, 100.0 * saved / file.Bytes),
+                    Detail: "正在通过 Edge 更新下载链接", TotalBytes: file.Bytes));
+                if (await renew(source, token) is not { } next || !SameResource(source, next))
+                    throw Rejected();
                 previous = saved;
                 source = next;
             }

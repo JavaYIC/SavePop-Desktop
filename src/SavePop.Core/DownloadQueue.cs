@@ -333,15 +333,13 @@ public sealed class DownloadQueue : IAsyncDisposable
         lock (gate) job.Renewal = pendingLink;
         try
         {
-            Update(job, row => row with
-            {
-                Status = DownloadStatus.Preparing,
-                Percent = row.Percent ?? 0,
-                Detail = "正在通过 Edge 更新下载链接",
-                BytesPerSecond = null,
-                EstimatedRemaining = null
-            });
-            return await pendingLink.Result.Task.WaitAsync(TimeSpan.FromSeconds(90), token).ConfigureAwait(false);
+            // The page can acknowledge a click even when Edge never creates a new download.
+            // Don't prompt for a second click during a normal, quick automatic renewal.
+            var response = pendingLink.Result.Task.WaitAsync(TimeSpan.FromSeconds(90), token);
+            await Task.WhenAny(response, Task.Delay(TimeSpan.FromSeconds(8), token)).ConfigureAwait(false);
+            if (!response.IsCompleted)
+                Update(job, row => row with { Detail = "请回原页再点同一下载按钮" });
+            return await response.ConfigureAwait(false);
         }
         catch (TimeoutException) { return null; }
         finally { lock (gate) job.Renewal = null; }
