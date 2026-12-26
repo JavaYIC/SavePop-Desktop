@@ -424,7 +424,11 @@ try {
     if (audio) await checkAudioPopup(targets);
   }
 } finally {
-  if (server) server.close();
+  if (server) {
+    server.close();
+    // A paused download may leave a loopback socket open for an entire idle timeout.
+    server.closeAllConnections();
+  }
   cdp?.close();
   if (browser.pid && browser.exitCode === null) browser.kill();
   if (path.dirname(profile) === temp && path.basename(profile).startsWith("savepop-browser-test-")) {

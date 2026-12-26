@@ -240,3 +240,41 @@ test("a different edition, untrusted origin, subframe or missing signed URL neve
     assert.ok(!view.sent.find(m => m.action === "file").canRenew);
   }
 });
+
+test("repeated renewals stay in a single transfer and stop if the page goes away", async () => {
+  let attempts = 0;
+  const view = await browser({ change: ticket, finish(request) {
+    if (request.action === "file-status") return "renew";
+    if (request.action !== "file-renew") throw new Error("unexpected command");
+    return request.url ? "running" : "failed";
+  } });
+  const { chrome } = view.env;
+  chrome.runtime.onMessage.send(source, sender);
+  chrome.tabs = { async sendMessage() {
+    if (++attempts > 2) throw new Error("original document closed");
+    view.downloads.onCreated.send({ ...sample, ...ticket, id: 20 + attempts,
+      finalUrl: original + "?next" + attempts });
+    return true;
+  } };
+  await view.start();
+  assert.deepEqual(view.actions, ["pause", "renewal", "renewal", "resume"]);
+  const requests = view.sent.filter(m => m.transferId);
+  assert.equal(new Set(requests.map(m => m.transferId)).size, 1);
+  assert.equal(requests.filter(m => m.action === "file").length, 1);
+  assert.deepEqual(requests.filter(m => m.action === "file-renew").map(m => m.url),
+    [original + "?next1", original + "?next2", undefined]);
+  assert.deepEqual(view.store, {});
+});
+
+test("turning off EXE capture stops an outstanding renewal before it can click anything", async () => {
+  const rules = { ...defaults };
+  const view = await browser({ change: ticket, rules, during() { rules.extensions = "pdf"; },
+    finish: m => m.action === "file-status" ? "renew" : "failed" });
+  let contacted = false;
+  view.env.chrome.runtime.onMessage.send(source, sender);
+  view.env.chrome.tabs = { async sendMessage() { contacted = true; return false; } };
+  await view.start();
+  assert.equal(contacted, false);
+  assert.deepEqual(view.actions, ["pause", "resume"]);
+  assert.equal(view.sent.at(-1).url, undefined);
+});
