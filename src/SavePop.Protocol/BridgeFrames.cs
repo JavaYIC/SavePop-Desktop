@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text.Json.Serialization;
 
 namespace SavePop.Protocol;
 
@@ -8,7 +9,14 @@ public sealed record BridgeRequest(string? Action, string? Url, string? Title, s
     public PostHint[]? Media { get; init; }
     // Only for tiktok-sound. The expiring media URL must not become a retry URL.
     public TikTokSoundHint? Sound { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? TransferId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public BrowserFile? File { get; init; }
 }
+
+// Filename is a leaf supplied by the browser. No target directory, cookies or arbitrary headers.
+public sealed record BrowserFile(string Name, long Bytes, string Site);
 
 public sealed record TikTokSoundHint(string? PostId, string? MusicId, string? PlayUrl, double Duration,
     string? Title = null, string? Author = null)

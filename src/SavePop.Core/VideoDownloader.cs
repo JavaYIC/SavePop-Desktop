@@ -460,13 +460,13 @@ internal sealed class VideoDownloader(string toolsDirectory, PostNetwork? postNe
             throw new DownloadException("插件指定的文件夹是链接，请选择普通文件夹后重试。");
     }
 
-    private static void CreateScratchDirectory(string path)
+    internal static void CreateScratchDirectory(string path)
     {
         if (Directory.CreateDirectory(path).Attributes.HasFlag(FileAttributes.ReparsePoint))
             throw new DownloadException("临时目录已被重定向，请更换下载目录后重试。");
     }
 
-    private static void TryDeleteDirectory(string directory, bool recursive)
+    internal static void TryDeleteDirectory(string directory, bool recursive)
     {
         try
         {
@@ -562,6 +562,11 @@ internal sealed class VideoDownloader(string toolsDirectory, PostNetwork? postNe
     private static string PublishFile(string downloadsDirectory, string path, string stem, CancellationToken token)
     {
         string extension = Path.GetExtension(path).ToLowerInvariant();
+        return PublishNamedFile(downloadsDirectory, path, stem, extension, token);
+    }
+
+    internal static string PublishNamedFile(string downloadsDirectory, string path, string stem, string extension, CancellationToken token)
+    {
         for (var number = 1; ; number++)
         {
             token.ThrowIfCancellationRequested();

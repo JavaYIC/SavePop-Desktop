@@ -7,6 +7,7 @@ using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
+using SavePop.Protocol;
 
 namespace SavePop.Core;
 
@@ -18,6 +19,16 @@ internal static class DirectMp4Downloader
     private const int CheckpointInterval = 4 * 1024 * 1024;
     private const int HeaderSize = 16;
     private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(15);
+    // Edge already followed the redirects and supplied its final URL. Never follow a new
+    // redirect into a different file, a login page or an internal destination.
+    private static readonly HttpClient FileClient = new(new SocketsHttpHandler
+    {
+        ConnectTimeout = TimeSpan.FromSeconds(10),
+        MaxConnectionsPerServer = MaximumRanges,
+        AllowAutoRedirect = false,
+        UseCookies = false
+    })
+    { Timeout = Timeout.InfiniteTimeSpan };
     private static readonly HttpClient Client = new(new SocketsHttpHandler
     {
         ConnectTimeout = TimeSpan.FromSeconds(10),
@@ -47,6 +58,11 @@ internal static class DirectMp4Downloader
 
     internal static void CleanupWorkForRetry(string work) => Mp4ResumeCheckpoint.CleanupWorkForRetry(work);
 
+    internal static async Task<string> TransferFileAsync(Uri source, BrowserFile file, string work,
+        Action<DownloadProgress> report, CancellationToken token) =>
+        await TryTransferAsync(new(source, MaximumRanges, File: file), work, _ => { }, report, token)
+            ?? throw new DownloadException("下载内容与浏览器中的文件不符。");
+
     private static async Task<string?> TryTransferAsync(MediaSource source, string work,
         Action<string> updateTitle, Action<DownloadProgress> updateProgress, CancellationToken token)
     {
@@ -63,7 +79,7 @@ internal static class DirectMp4Downloader
 
             if (probe.StatusCode == HttpStatusCode.PartialContent)
             {
-                if (!CouldBeMedia(probe))
+                if (!AcceptContent(probe, source))
                 {
                     if (keepCheckpoint)
                         Mp4ResumeCheckpoint.Discard(work);
@@ -76,7 +92,7 @@ internal static class DirectMp4Downloader
                     GetValidator(probe) is { } validator && await CheckProbeByteAsync(probe, token))
                 {
                     parallel = new ParallelSource(source, probe.RequestMessage?.RequestUri ?? source.Url,
-                        size.Value, validator, source.FileName ?? GetFileName(probe, source.Url));
+                        size.Value, validator, StagingName(source, probe));
                 }
             }
             else if (probe.StatusCode is not (HttpStatusCode.BadRequest or
@@ -144,7 +160,8 @@ internal static class DirectMp4Downloader
         timeout.CancelAfter(IdleTimeout);
         try
         {
-            return await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            var client = source.File is null ? Client : FileClient;
+            return await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
@@ -229,10 +246,10 @@ internal static class DirectMp4Downloader
 
             // Keep a completed set of ranges if the caller cancels before publishing the finished file.
             checkpoint?.Flush(output);
-            var header = new byte[HeaderSize];
+            var header = new byte[(int)Math.Min(HeaderSize, source.Length)];
             if (RandomAccess.GetLength(output) != source.Length ||
                 await RandomAccess.ReadAsync(output, header, 0, token) != header.Length ||
-                !HasMp4Header(header, source.Length))
+                !AcceptHeader(source.Media, header, source.Length))
                 return RangeResult.Rejected;
 
             return RangeResult.Completed;
@@ -267,7 +284,7 @@ internal static class DirectMp4Downloader
                 throw UnexpectedStatus(response);
             }
 
-            if (!MatchesRange(response, position, end, source.Length) || !CouldBeMedia(response) ||
+            if (!MatchesRange(response, position, end, source.Length) || !AcceptContent(response, source.Media) ||
                 response.RequestMessage?.RequestUri != source.Url ||
                 !MatchesValidator(response, source.Validator))
             {
@@ -282,7 +299,7 @@ internal static class DirectMp4Downloader
                 int limit = (int)Math.Min(BufferSize, end - position + 1);
                 int read = await ReadBodyAsync(body, buffer.AsMemory(0, limit), timeout, token);
                 if (read == 0)
-                    throw new DownloadException("MP4 分段提前结束。");
+                    throw new DownloadException("文件分段提前结束。");
                 await RandomAccess.WriteAsync(output, buffer.AsMemory(0, read), position, token);
                 position += read;
                 if (hash is not null)
@@ -332,7 +349,7 @@ internal static class DirectMp4Downloader
     private static async Task<string?> SaveWholeAsync(HttpResponseMessage response, MediaSource source,
         string work, Action<string> updateTitle, Action<DownloadProgress> updateProgress, CancellationToken token)
     {
-        if (!CouldBeMedia(response))
+        if (!AcceptContent(response, source))
             return null;
 
         long? length = response.Content.Headers.ContentLength;
@@ -340,7 +357,7 @@ internal static class DirectMp4Downloader
         {
             if (range.From != 0 || range.Length is not > 0 || range.To != range.Length - 1 ||
                 length is not null && range.Length != length)
-                throw new DownloadException("服务器只返回了部分视频，无法保存完整的 MP4。");
+                throw new DownloadException("服务器只返回了部分内容，无法保存完整文件。");
             length = range.Length;
         }
 
@@ -349,37 +366,41 @@ internal static class DirectMp4Downloader
         var buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
         try
         {
+            if (source.File is { Bytes: > 0 } file) length ??= file.Bytes;
+            int needed = (int)Math.Min(HeaderSize, length ?? HeaderSize);
             int headerLength = 0;
-            while (headerLength < HeaderSize)
+            while (headerLength < needed)
             {
                 int read = await ReadBodyAsync(body,
-                    buffer.AsMemory(headerLength, HeaderSize - headerLength), timeout, token);
+                    buffer.AsMemory(headerLength, needed - headerLength), timeout, token);
                 if (read == 0)
                     return null;
                 headerLength += read;
             }
-            if (!HasMp4Header(buffer.AsSpan(0, HeaderSize), length))
+            if (!AcceptHeader(source, buffer.AsSpan(0, needed), length))
                 return null;
 
-            string fileName = source.FileName ?? GetFileName(response, source.Url);
+            string fileName = StagingName(source, response);
             updateTitle(Path.GetFileNameWithoutExtension(fileName));
             string path = Path.Combine(work, fileName);
             var progress = new TransferProgress(length, updateProgress);
             await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write,
                 FileShare.None, bufferSize: BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            long written = HeaderSize;
-            await output.WriteAsync(buffer.AsMemory(0, HeaderSize), token);
-            progress.Add(HeaderSize);
+            long written = needed;
+            await output.WriteAsync(buffer.AsMemory(0, needed), token);
+            progress.Add(needed);
             int next;
             while ((next = await ReadBodyAsync(body, buffer.AsMemory(0, BufferSize), timeout, token)) > 0)
             {
+                if (length is not null && next > length - written)
+                    throw new DownloadException("文件超过了服务器声明的长度。");
                 await output.WriteAsync(buffer.AsMemory(0, next), token);
                 written += next;
                 progress.Add(next);
             }
 
             if (length is not null && written != length)
-                throw new DownloadException("MP4 文件的实际长度和服务器声明的不一致。");
+                throw new DownloadException("文件的实际长度和服务器声明的不一致。");
             return path;
         }
         finally
@@ -396,7 +417,7 @@ internal static class DirectMp4Downloader
         }
         catch (Exception error) when (error is IOException or HttpRequestException)
         {
-            throw new DownloadException("无法读取直链服务器返回的视频。");
+            throw new DownloadException("无法读取直链服务器返回的文件。");
         }
     }
 
@@ -415,7 +436,7 @@ internal static class DirectMp4Downloader
         catch (Exception error) when (error is IOException or HttpRequestException)
         {
             token.ThrowIfCancellationRequested();
-            throw new DownloadException("接收 MP4 文件时，服务器连接中断。");
+            throw new DownloadException("接收文件时，服务器连接中断。");
         }
         finally
         {
@@ -452,15 +473,31 @@ internal static class DirectMp4Downloader
             ? tag.Equals(response.Headers.ETag)
             : response.Content.Headers.LastModified == validator.Date;
 
-    private static bool CouldBeMedia(HttpResponseMessage response)
+    private static string StagingName(MediaSource source, HttpResponseMessage response) =>
+        source.File is not null ? "payload.tmp" : source.FileName ?? GetFileName(response, source.Url);
+
+    private static bool AcceptContent(HttpResponseMessage response, MediaSource source)
     {
         var headers = response.Content.Headers;
         string mediaType = headers.ContentType?.MediaType ?? "";
-        return headers.ContentEncoding.All(value => value.Equals("identity", StringComparison.OrdinalIgnoreCase)) &&
-               !mediaType.StartsWith("text/", StringComparison.OrdinalIgnoreCase) &&
+        if (!headers.ContentEncoding.All(value => value.Equals("identity", StringComparison.OrdinalIgnoreCase)))
+            return false;
+        if (source.File is { } file)
+        {
+            long? size = headers.ContentRange?.Length ?? headers.ContentLength;
+            return (size is > 0 || file.Bytes > 0) && (file.Bytes == 0 || size is null || file.Bytes == size) &&
+                !mediaType.Contains("html", StringComparison.OrdinalIgnoreCase) &&
+                (!mediaType.Contains("json", StringComparison.OrdinalIgnoreCase) || file.Name.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) &&
+                (!mediaType.Contains("xml", StringComparison.OrdinalIgnoreCase) || file.Name.EndsWith(".xml", StringComparison.OrdinalIgnoreCase));
+        }
+        return !mediaType.StartsWith("text/", StringComparison.OrdinalIgnoreCase) &&
                !mediaType.Contains("json", StringComparison.OrdinalIgnoreCase) &&
                !mediaType.Contains("xml", StringComparison.OrdinalIgnoreCase);
     }
+
+    private static bool AcceptHeader(MediaSource source, ReadOnlySpan<byte> bytes, long? length) =>
+        source.File is { } file ? BrowserFileDownloader.MatchesHeader(file.Name, bytes)
+            : bytes.Length >= HeaderSize && HasMp4Header(bytes, length);
 
     private static bool HasMp4Header(ReadOnlySpan<byte> header, long? length)
     {
@@ -508,10 +545,10 @@ internal static class DirectMp4Downloader
     private static DownloadException UnexpectedStatus(HttpResponseMessage response) =>
         response.StatusCode == HttpStatusCode.TooManyRequests || response.Headers.RetryAfter is not null
             ? new($"服务器暂时限制下载（HTTP {(int)response.StatusCode}），请稍后重试。", retryLater: true)
-            : new($"直链服务器没有返回完整的视频（HTTP {(int)response.StatusCode}）。");
+            : new($"直链服务器没有返回完整文件（HTTP {(int)response.StatusCode}）。");
 
     private sealed record MediaSource(Uri Url, int Ranges, string? FileName = null, Uri? Referer = null,
-        string? UserAgent = null);
+        string? UserAgent = null, BrowserFile? File = null);
 
     private sealed record ParallelSource(MediaSource Media, Uri Url, long Length,
         RangeConditionHeaderValue Validator, string FileName);
