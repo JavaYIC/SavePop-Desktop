@@ -7,18 +7,53 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 
-// Usage: node tests/browser-smoke.mjs [--hover-only | --zhihu-pin | --reload | loopback fixture URL] [browser executable] [--audio]
+// Usage: node tests/browser-smoke.mjs [--hover-only | --zhihu-pin | --reload | --file-handoff | loopback fixture URL] [browser executable] [--audio]
 const audio = process.argv.includes("--audio");
 const [address, browserPath] = process.argv.slice(2).filter(arg => arg !== "--audio");
 const reloadCheck = address === "--reload";
 const pinCheck = address === "--zhihu-pin";
+const fileCheck = address === "--file-handoff";
 const pin = "https://www.zhihu.com/pin/2088240063423460530";
-const hoverOnly = address === "--hover-only" || reloadCheck || pinCheck;
+const hoverOnly = address === "--hover-only" || reloadCheck || pinCheck || fileCheck;
+const fileBytes = fileCheck && gzipSync(Buffer.alloc(1024 * 1024, 65), { level: 0 });
+let segments = 0;
+if (fileCheck) {
+  assert.ok(process.env.SAVEPOP_DATA_DIR && process.env.SAVEPOP_DOWNLOADS_DIR,
+    "Run only with an isolated test desktop and a registered test host");
+  const settings = JSON.parse(await readFile(path.join(process.env.SAVEPOP_DATA_DIR, "settings.json"), "utf8"));
+  assert.deepEqual(settings.fileCapture, { enabled: true, extensions: "gz", sites: "127.0.0.1" });
+}
 if (audio) assert.ok(address && !hoverOnly && process.env.SAVEPOP_DATA_DIR && process.env.SAVEPOP_DOWNLOADS_DIR,
   "Run the popup check with an isolated test desktop, profile and local fixture");
-const server = hoverOnly && createServer((_, response) => {
+const server = hoverOnly && createServer((request, response) => {
+  if (fileCheck && /^\/(direct\.gz|edge\.bin|fallback\.gz)$/.test(request.url)) {
+    const isEdge = (request.headers["user-agent"] || "").includes("Chrome/");
+    if (!isEdge && request.url === "/fallback.gz") return response.writeHead(403).end();
+    const range = /^bytes=(\d+)-(\d+)$/.exec(request.headers.range);
+    const from = range ? Number(range[1]) : 0, to = range ? Number(range[2]) : fileBytes.length - 1;
+    if (range && !isEdge && to > 0) segments++;
+    response.writeHead(range ? 206 : 200, {
+      "Content-Type": "application/octet-stream", "Content-Length": to - from + 1, ETag: '"fixture"',
+      "Content-Disposition": "attachment; filename=" + request.url.slice(1), "Accept-Ranges": "bytes",
+      ...(range ? { "Content-Range": "bytes " + from + "-" + to + "/" + fileBytes.length } : {})
+    });
+    if (!isEdge) return response.end(fileBytes.subarray(from, to + 1));
+    let offset = from;
+    const timer = setInterval(() => {
+      const next = Math.min(to + 1, offset + 32768);
+      response.write(fileBytes.subarray(offset, next));
+      offset = next;
+      if (offset > to) { clearInterval(timer); response.end(); }
+    }, 70);
+    response.on("close", () => clearInterval(timer));
+    return;
+  }
   response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+  if (fileCheck) return response.end('<!doctype html><style>body{margin:64px;min-height:1500px}a{padding:10px}video{display:block}</style>' +
+    '<a href="/direct.gz">GZ</a><a href="/edge.bin">BIN</a><a href="/fallback.gz">Fallback</a>' +
+    '<video width="480" height="270"></video>');
   if (pinCheck) return response.end(`<!doctype html><title>Pin fixture</title>
     <style>body{margin:64px;min-height:1500px} video{display:block;background:#37314b}
     .PinItem,.player{position:relative;width:480px}.controls,.poster{position:absolute;inset:0}
@@ -42,9 +77,18 @@ const executable = browserPath || path.join(
 const sourceExtension = fileURLToPath(new URL("../extension", import.meta.url));
 const temp = path.resolve(tmpdir());
 const profile = await mkdtemp(path.join(temp, "savepop-browser-test-"));
-const extension = reloadCheck || pinCheck ? path.join(profile, "test-extension") : sourceExtension;
-if (reloadCheck || pinCheck) {
+const extension = reloadCheck || pinCheck || fileCheck ? path.join(profile, "test-extension") : sourceExtension;
+if (extension !== sourceExtension) {
   await cp(sourceExtension, extension, { recursive: true });
+}
+if (fileCheck) {
+  // Only the throwaway profile gets pre-authorized. The working extension and
+  // an interactive Edge profile never have their permissions changed by a test.
+  const file = path.join(extension, "manifest.json");
+  const manifest = JSON.parse(await readFile(file, "utf8"));
+  manifest.permissions.push(...manifest.optional_permissions);
+  delete manifest.optional_permissions;
+  await writeFile(file, JSON.stringify(manifest));
 }
 if (pinCheck) {
   // Only the temporary test copy receives the synthetic page URL. Run the actual
@@ -237,6 +281,30 @@ try {
   }
 
   await waitFor(() => evaluate('Boolean(document.querySelector("[data-savepop-floating]"))'), "the extension content script");
+  if (fileCheck) {
+    const edgeFolder = path.join(profile, "downloads");
+    await cdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: edgeFolder });
+    const history = async () => JSON.parse(await readFile(path.join(process.env.SAVEPOP_DATA_DIR, "downloads.json"),
+      "utf8").catch(() => "[]"));
+    const click = async index => {
+      const point = await evaluate('(() => {const r=document.links[' + index + '].getBoundingClientRect();return {x:r.x+16,y:r.y+12};})()');
+      for (const type of ["mousePressed", "mouseReleased"])
+        await cdp.send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+    };
+    const found = async (folder, name) => (await readFile(path.join(folder, name)).catch(() => null))?.equals(fileBytes);
+    await click(0);
+    await waitFor(() => found(process.env.SAVEPOP_DOWNLOADS_DIR, "direct.gz"), "SavePop handoff with identical GZ bytes");
+    assert.ok(segments > 1, "SavePop used multiple GET ranges");
+    await click(1);
+    await waitFor(() => found(edgeFolder, "edge.bin"), "unselected format saved by Edge");
+    assert.ok(!await found(edgeFolder, "direct.gz"), "Edge did not publish a duplicate");
+    assert.ok(!(await history()).some(row => row.title === "edge.bin"), "no unselected entry in SavePop");
+    await click(2);
+    await waitFor(() => found(edgeFolder, "fallback.gz"), "Edge resumed the original after a desktop 403");
+    assert.ok((await history()).some(row => row.title === "fallback.gz" && row.status === 4), "desktop actually attempted fallback");
+    assert.ok(!await found(process.env.SAVEPOP_DOWNLOADS_DIR, "fallback.gz"));
+    console.log("Edge handoff to native host, identical bytes, unselected type, no duplicate, and 403 recovery passed.");
+  }
   await cdp.send("Emulation.setEmulatedMedia", { features: [
     { name: "prefers-reduced-motion", value: "no-preference" }
   ] });
