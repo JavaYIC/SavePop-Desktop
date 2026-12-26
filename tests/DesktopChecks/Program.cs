@@ -102,7 +102,18 @@ internal static partial class DesktopChecks
         try
         {
             window.Show();
-            Wait(() => window.IsLoaded && list.Items.Count == 3, "window initialized");
+            Wait(() => window.IsLoaded, "window initialized");
+            var activeTab = Get<RadioButton>("ActiveSection");
+            var showFailed = Get<Button>("ShowFailedButton");
+            Check(activeTab.IsChecked == true && Get<TextBlock>("SectionTitle").Text == "进行中" &&
+                list.Items.Count == 0 && Get<TextBlock>("EmptyHint").IsVisible && showFailed.IsVisible &&
+                Get<TextBlock>("AllCount").Text == "3", "startup defaults to active with a route to failed history");
+            search.Text = "missing";
+            Check(!showFailed.IsVisible, "empty search does not offer unrelated failures");
+            search.Clear();
+            Click(showFailed);
+            Check(all.IsChecked == true && list.Items.Count == 3 && list.SelectedItem is DownloadRow selected &&
+                selected.Id == failed.Id, "failure link reveals and selects the failed download");
             var patch = CheckReleaseSelection(window, upgrade);
             Check(((DownloadRow)list.Items[0]).Id == first.Id, "newest completion first");
             Check(ActionFor(first.Id, "在文件夹中显示").IsVisible, "completed file action");
@@ -259,6 +270,7 @@ internal static partial class DesktopChecks
             url.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(url)!, 0, Key.Enter)
             { RoutedEvent = Keyboard.PreviewKeyDownEvent });
             Wait(() => add.IsEnabled && list.Items.Count == 1 && url.Text == "", "Enter adds a job");
+            Check(activeTab.IsChecked == true && !showFailed.IsVisible, "new job stays in the active view");
             Check(upgrade.IsVisible && !upgrade.IsEnabled, "running download disables restart");
             var active = (DownloadRow)list.Items[0];
             Check(queue.Snapshot().Single(item => item.Id == active.Id).Preferences?.AudioFormat is null,
@@ -449,6 +461,10 @@ internal static partial class DesktopChecks
             window.Show();
             window.UpdateLayout();
             var list = (ListBox)window.FindName("DownloadList");
+            Check(window.ActiveSection.IsChecked == true && list.Items.Count == 0 && !window.ShowFailedButton.IsVisible,
+                "completed-only history stays out of the default view");
+            window.AllSection.IsChecked = true;
+            window.UpdateLayout();
             var realized = Children(list).OfType<ListBoxItem>().Count();
             Check(list.Items.Count == 2000 && realized is > 0 and < 50,
                 $"virtualization ({realized} of 2000 rows realized, warm layout {sw.ElapsedMilliseconds} ms)");

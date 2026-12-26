@@ -158,7 +158,7 @@
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <TextBlock x:Name="SectionTitle" Text="全部下载" FontSize="29" FontWeight="SemiBold"
+                <TextBlock x:Name="SectionTitle" Text="进行中" FontSize="29" FontWeight="SemiBold"
                            VerticalAlignment="Center" AutomationProperties.HeadingLevel="Level1" />
                 <Grid Grid.Column="1" x:Name="SearchPanel" Width="204" VerticalAlignment="Center">
                     <TextBox x:Name="SearchBox" AutomationProperties.Name="搜索下载记录" AutomationProperties.AcceleratorKey="Ctrl+F"
@@ -352,6 +352,9 @@
                     <TextBlock x:Name="EmptyHint" Text="在 Edge 视频上点击「下载」，或在上方粘贴链接。"
                                TextAlignment="Center" Foreground="{StaticResource Muted}" FontSize="13" Margin="0,7,0,0"
                                TextWrapping="Wrap" MaxWidth="300" />
+                    <Button x:Name="ShowFailedButton" Style="{StaticResource QuietButton}" Margin="0,9,0,0"
+                            HorizontalAlignment="Center" Foreground="{StaticResource Accent}" Visibility="Collapsed"
+                            Click="ShowFailed" ToolTip="在全部下载中定位最近的失败任务" />
                 </StackPanel>
             </Grid>
 

@@ -34,7 +34,7 @@ public partial class MainWindow : Window
         Interval = TimeSpan.FromHours(1)
     };
     private readonly Version installedVersion;
-    private string section = "All";
+    private string section = "Active";
     private string search = "";
     private readonly DispatcherTimer feedbackTimer = new() { Interval = TimeSpan.FromSeconds(3) };
     private int refreshScheduled;
@@ -66,7 +66,7 @@ public partial class MainWindow : Window
         DownloadList.ItemsSource = view;
         InstalledVersionLabel.Text = $"当前版本 {FormatVersion(installedVersion)}";
         RefreshSettingsControls();
-        AllSection.IsChecked = true;
+        ActiveSection.IsChecked = true;
         queue.Changed += QueueChanged;
         Loaded += OnLoaded;
         updateTimer.Tick += OnUpdateTimerTick;
@@ -110,6 +110,8 @@ public partial class MainWindow : Window
                 continue;
             }
 
+            // A removal and a new job can share a dispatcher tick without changing the total.
+            countsChanged = true;
             row = new DownloadRow(item, queue.Plugins);
             byId.Add(item.Id, row);
             rows.Add(row);
@@ -344,7 +346,21 @@ public partial class MainWindow : Window
         EmptyState.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed;
         EmptyTitle.Text = search.Length > 0 ? "没有匹配的下载" : emptyTitle;
         EmptyHint.Text = search.Length > 0 ? "试试其他关键词，或按 Esc 清除搜索。" : "在 Edge 视频上点击「下载」，或在上方粘贴链接。";
-        EmptyHint.Visibility = section == "All" || search.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        EmptyHint.Visibility = section != "Completed" || search.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        int failed = section == "Active" && count == 0 && search.Length == 0
+            ? rows.Count(row => row.HasError) : 0;
+        ShowFailedButton.Visibility = failed > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (failed > 0) ShowFailedButton.Content = $"查看失败记录（{failed}）";
+    }
+
+    private void ShowFailed(object sender, RoutedEventArgs e)
+    {
+        AllSection.IsChecked = true;
+        var failed = DownloadList.Items.OfType<DownloadRow>().FirstOrDefault(row => row.HasError);
+        if (failed is null) return;
+        DownloadList.SelectedItem = failed;
+        DownloadList.ScrollIntoView(failed);
+        DownloadList.Focus();
     }
 
     private void AdjustLayout(object sender, SizeChangedEventArgs e)
