@@ -134,6 +134,24 @@ internal sealed class Mp4ResumeCheckpoint
         TryDelete(Path.Combine(directory, TemporaryName));
     }
 
+    public static void RemoveForDeletedJob(DownloadPreferences saved, Guid id)
+    {
+        try
+        {
+            var directory = SavePopStorage.ExistingDirectWork(saved, id);
+            if (directory is null || ReadState(directory) is null) return;
+            // Do not sweep unrelated files, even inside the private cache. Only remove empty directories.
+            File.Delete(Path.Combine(directory, PartName));
+            File.Delete(Path.Combine(directory, StateName));
+            Directory.Delete(directory, recursive: false);
+            Directory.Delete(Path.GetDirectoryName(directory)!, recursive: false);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Debug.WriteLine($"SavePop retained inaccessible resume data: {error.GetType().Name}");
+        }
+    }
+
     public static void CleanupWorkForRetry(string directory)
     {
         try

@@ -686,7 +686,7 @@ public partial class MainWindow : Window
         {
             // Snapshot intent before the dialog. A retry must not inherit permission to cancel.
             bool cancelActive = row.IsActive;
-            var dialog = new RemoveDownloadWindow(row.Title, cancelActive) { Owner = this };
+            var dialog = new RemoveDownloadWindow(row) { Owner = this };
             if (dialog.ShowDialog() != true || windowClosed) return;
             var result = await queue.RemoveAsync(row.Id, cancelActive, windowLifetime.Token);
             if (windowClosed) return;

@@ -171,11 +171,12 @@ public sealed record SavePopStorage(string Data, string Downloads, string? Downl
     private static bool IsOrdinaryDirectory(string path) => Directory.Exists(path) && !IsRedirected(path);
 
     private static string OldScratch(string directory) => Path.Combine(directory, "." + PreviousName.ToLowerInvariant() + "-work");
+    private static string CurrentScratch(string directory) => Path.Combine(directory, ".savepop-work");
 
     private static string RenameScratch(string directory)
     {
         string old = OldScratch(directory);
-        string scratch = Path.Combine(directory, ".savepop-work");
+        string scratch = CurrentScratch(directory);
         if (!Path.Exists(scratch) && IsOrdinaryDirectory(old))
         {
             try { Directory.Move(old, scratch); }
@@ -193,5 +194,33 @@ public sealed record SavePopStorage(string Data, string Downloads, string? Downl
         string old = OldScratch(directory);
         return !Path.Exists(Path.Combine(scratch, job)) && IsOrdinaryDirectory(old) &&
             IsOrdinaryDirectory(Path.Combine(old, job)) ? old : scratch;
+    }
+
+    // Deleting a record must not create, migrate or follow links into any download directory.
+    internal static string? ExistingDirectWork(DownloadPreferences saved, Guid id)
+    {
+        if (id == Guid.Empty || !Path.IsPathFullyQualified(saved.DownloadsDirectory)) return null;
+        var directory = Path.GetFullPath(saved.DownloadsDirectory);
+        if (directory.StartsWith(@"\\", StringComparison.Ordinal)) return null;
+        if (saved.PluginFolder is { } folder)
+        {
+            if (!DownloadPlugin.IsSafeFolder(folder)) return null;
+            directory = Path.Combine(directory, folder);
+        }
+        var ancestors = new Stack<string>();
+        for (var parent = new DirectoryInfo(directory); parent is not null; parent = parent.Parent)
+            ancestors.Push(parent.FullName);
+        if (!ancestors.All(IsOrdinaryDirectory)) return null;
+
+        foreach (var scratch in new[] { CurrentScratch(directory), OldScratch(directory) })
+        {
+            if (!Path.Exists(scratch)) continue;
+            if (!IsOrdinaryDirectory(scratch)) return null;
+            var job = Path.Combine(scratch, id.ToString("N"));
+            if (!Path.Exists(job)) continue;
+            var direct = Path.Combine(job, "direct");
+            return IsOrdinaryDirectory(job) && IsOrdinaryDirectory(direct) ? direct : null;
+        }
+        return null;
     }
 }

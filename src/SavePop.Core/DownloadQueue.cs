@@ -486,10 +486,13 @@ public sealed class DownloadQueue : IAsyncDisposable
     public async Task<BridgeReply> RemoveAsync(Guid id, bool cancelActive = false, CancellationToken cancellationToken = default)
     {
         Task<BridgeReply>? completion = null;
+        DownloadState? removed = null;
         var result = await ScheduleAsync(() =>
         {
             if (CheckReady() is { } blocked) return blocked;
-            if (!active.TryGetValue(id, out var job)) return RemoveRecord(id);
+            active.TryGetValue(id, out var job);
+            if (job?.Removal is null) removed = history.GetValueOrDefault(id);
+            if (job is null) return RemoveRecord(id);
             if (!cancelActive) return new(false, "任务仍在进行，请先确认取消下载。");
             if (job.PendingNode is { } node)
             {
@@ -504,7 +507,16 @@ public sealed class DownloadQueue : IAsyncDisposable
             if (!job.UserCanceled) CancelRunning(job);
             return new(true);
         }, cancellationToken).ConfigureAwait(false);
-        return completion is null ? result : await completion.ConfigureAwait(false);
+        if (completion is not null) result = await completion.ConfigureAwait(false);
+        // Only after the worker has stopped and the removal is durable. Never do disk cleanup under gate.
+        if (result.Ok && removed is
+            {
+                Status: not DownloadStatus.Completed, FilePath: null,
+                SourceVideoId: null, Media: null, Preferences: { } saved
+            } &&
+            ReadSource(removed.Url) is { } source && DirectMp4Downloader.IsDirectLink(source))
+            await Task.Run(() => Mp4ResumeCheckpoint.RemoveForDeletedJob(saved, id)).ConfigureAwait(false);
+        return result;
     }
 
     private BridgeReply RemoveRecord(Guid id)

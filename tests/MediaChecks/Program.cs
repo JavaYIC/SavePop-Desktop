@@ -14,6 +14,7 @@ try
 {
     YouTubeChecks.Run(sandbox.FullName, Check);
     PluginRules.Run(sandbox.FullName, Check);
+    await ResumeRemovalChecks.Run(sandbox.FullName, Check);
     var setup = new ProcessStartInfo(ffmpeg)
     {
         WorkingDirectory = sandbox.FullName,
