@@ -741,6 +741,18 @@ public sealed class DownloadQueue : IAsyncDisposable
         }
     }
 
+    private Guid? PreviousFile(Job job)
+    {
+        if (job.File is not { Bytes: > 0 } file || job.Source.Query.Length == 0) return null;
+        var origin = job.Source.GetLeftPart(UriPartial.Authority) + "/";
+        lock (gate)
+        {
+            return history.Values.Where(row => row.Status == DownloadStatus.Failed && row.File == file &&
+                row.Url == origin && row.RetryUrl is null && row.Preferences?.DownloadsDirectory == job.Preferences.DownloadsDirectory &&
+                !active.ContainsKey(row.Id)).MaxBy(row => row.CreatedAt)?.Id;
+        }
+    }
+
     private async Task RunAsync(Job job)
     {
         string? result = null;
@@ -779,7 +791,8 @@ public sealed class DownloadQueue : IAsyncDisposable
             result = job.File is { } file
                 ? await BrowserFileDownloader.DownloadAsync(job.Source, job.Id, job.Preferences,
                     file, Report, job.Stop.Token,
-                    job.CanRenew ? (expired, token) => WaitForFileLinkAsync(job, expired, token) : null).ConfigureAwait(false)
+                    job.CanRenew ? (expired, token) => WaitForFileLinkAsync(job, expired, token) : null,
+                    PreviousFile(job)).ConfigureAwait(false)
                 : await downloader.DownloadAsync(job.Source, job.Id, job.Preferences,
                     title => Update(job, item => item with { Title = CleanTitle(title, job.Source.Host) }),
                     Report, job.Stop.Token, job.YouTubeLogin, job.LocalVideo, media, job.PageSound).ConfigureAwait(false);

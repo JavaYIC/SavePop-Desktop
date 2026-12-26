@@ -7,7 +7,7 @@ internal static class BrowserFileDownloader
 {
     public static async Task<string> DownloadAsync(Uri source, Guid id, DownloadPreferences preferences,
         BrowserFile file, Action<DownloadProgress> report, CancellationToken token,
-        Func<Uri, CancellationToken, Task<Uri?>>? renew = null)
+        Func<Uri, CancellationToken, Task<Uri?>>? renew = null, Guid? previousId = null)
     {
         if (id == Guid.Empty || !FileCaptureRules.ValidFile(file) || BridgeFrames.ReadSource(source.AbsoluteUri) is null)
             throw new DownloadException("浏览器提供的文件信息无效。");
@@ -22,7 +22,9 @@ internal static class BrowserFileDownloader
         try
         {
             File.Delete(Path.Combine(work, "payload.tmp"));
-            string path = await TransferAsync(source, file, work, report, token, renew);
+            var earlier = previousId is { } prior && prior != id
+                ? SavePopStorage.ExistingDirectWork(preferences, prior) : null;
+            string path = await TransferAsync(source, file, work, report, token, renew, earlier);
             long bytes = new FileInfo(path).Length;
             string extension = Path.GetExtension(file.Name);
             if (bytes <= 0 || (file.Bytes > 0 && bytes != file.Bytes) ||
@@ -51,14 +53,15 @@ internal static class BrowserFileDownloader
         BridgeFrames.ReadSource(fresh.AbsoluteUri) is not null;
 
     private static async Task<string> TransferAsync(Uri source, BrowserFile file, string work,
-        Action<DownloadProgress> report, CancellationToken token, Func<Uri, CancellationToken, Task<Uri?>>? renew)
+        Action<DownloadProgress> report, CancellationToken token, Func<Uri, CancellationToken, Task<Uri?>>? renew,
+        string? earlier)
     {
         long previous = Mp4ResumeCheckpoint.SavedBytes(work);
         for (int attempt = 0; ; attempt++)
         {
             try
             {
-                return await DirectMp4Downloader.TransferFileAsync(source, file, work, report, token, attempt > 0);
+                return await DirectMp4Downloader.TransferFileAsync(source, file, work, report, token, attempt > 0, earlier);
             }
             catch (DirectMp4Downloader.FileLinkRejectedException error)
             {
@@ -67,7 +70,7 @@ internal static class BrowserFileDownloader
                 // Only an admitted, progressing transfer can request a new link. Refuse
                 // authentication challenges, repeated failures, and cross-resource changes.
                 if (renew is null || error.Code == System.Net.HttpStatusCode.Unauthorized ||
-                    attempt >= 32 || source.Query.Length == 0 || saved <= previous ||
+                    attempt >= 32 || source.Query.Length == 0 || saved <= Math.Max(previous, error.Restored) ||
                     file.Bytes <= saved || await renew(source, token) is not { } next || !SameResource(source, next))
                     throw new DownloadException($"文件服务器拒绝了分段请求（HTTP {(int)error.Code}），请从原网页重新下载。");
                 previous = saved;

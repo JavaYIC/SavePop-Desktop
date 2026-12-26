@@ -108,6 +108,31 @@ internal static class BrowserFileChecks
                 }
             }
             await CheckBridge(output, origin, file, bytes, check, stop.Token);
+            var interrupted = Guid.NewGuid();
+            string afterRestart = Path.Combine(output, "reopen");
+            await using (var first = new DownloadQueue(afterRestart, afterRestart, afterRestart))
+            {
+                check((await first.EnqueueFileAsync(interrupted, temporary.AbsoluteUri, small, stop.Token)).Ok,
+                    "a normal browser job starts before the page closes");
+                while (first.FileStatus(interrupted).FileState == "running") await Task.Delay(20, stop.Token);
+                check(first.FileStatus(interrupted).FileState == "failed", "the interrupted job has no live page to refresh it");
+            }
+            await using (var second = new DownloadQueue(afterRestart, afterRestart, afterRestart))
+            {
+                var prior = second.Snapshot().Single();
+                string cache = SavePopStorage.ExistingDirectWork(prior.Preferences!, interrupted)!;
+                string sentinel = Path.Combine(cache, "keep.txt");
+                File.WriteAllText(sentinel, "unrelated");
+                resumedAt = -1;
+                var subsequent = Guid.NewGuid();
+                check((await second.EnqueueFileAsync(subsequent, Next("fresh").AbsoluteUri, small, stop.Token)).Ok,
+                    "the user can reselect the same file with a fresh URL after restarting SavePop");
+                while (second.FileStatus(subsequent).FileState == "running") await Task.Delay(20, stop.Token);
+                var completed = second.Snapshot().Single(row => row.Id == subsequent);
+                check(resumedAt == prefix && completed.FilePath is not null && File.ReadAllBytes(completed.FilePath).SequenceEqual(piece)
+                    && File.ReadAllText(sentinel) == "unrelated" && Mp4ResumeCheckpoint.SavedBytes(cache) == 0,
+                    "a new job inherits verified bytes only, preserving the original history and unrelated files");
+            }
         }
         finally
         {

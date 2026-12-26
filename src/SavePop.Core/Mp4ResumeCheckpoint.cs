@@ -36,6 +36,35 @@ internal sealed class Mp4ResumeCheckpoint
     public static long SavedBytes(string directory) =>
         ReadState(directory)?.Prefixes.Sum(prefix => prefix?.Bytes ?? 0) ?? 0;
 
+    // When the browser issues a new download id, only a freshly probed, identical
+    // resource can claim an earlier failed job's journal. Never move unrelated files.
+    public static void TryAdopt(string directory, string earlier, string fingerprint)
+    {
+        if (ReadState(earlier)?.Fingerprint != fingerprint || Path.Exists(Path.Combine(directory, PartName)) ||
+            Path.Exists(Path.Combine(directory, StateName))) return;
+        var journal = Path.Combine(directory, StateName);
+        try
+        {
+            File.Copy(Path.Combine(earlier, StateName), journal);
+            try
+            {
+                File.Move(Path.Combine(earlier, PartName), Path.Combine(directory, PartName));
+            }
+            catch
+            {
+                TryDelete(journal);
+                throw;
+            }
+            TryDelete(Path.Combine(earlier, StateName));
+            VideoDownloader.TryDeleteDirectory(earlier, recursive: false);
+            VideoDownloader.TryDeleteDirectory(Path.GetDirectoryName(earlier)!, recursive: false);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Debug.WriteLine($"SavePop could not transfer the cache: {error.GetType().Name}");
+        }
+    }
+
     public static Mp4ResumeCheckpoint Open(string directory, string fingerprint, long length, int count,
         bool requireMatch = false)
     {

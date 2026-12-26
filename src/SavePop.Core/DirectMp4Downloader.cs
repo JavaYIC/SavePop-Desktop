@@ -59,8 +59,9 @@ internal static class DirectMp4Downloader
     internal static void CleanupWorkForRetry(string work) => Mp4ResumeCheckpoint.CleanupWorkForRetry(work);
 
     internal static async Task<string> TransferFileAsync(Uri source, BrowserFile file, string work,
-        Action<DownloadProgress> report, CancellationToken token, bool requireResume = false) =>
-        await TryTransferAsync(new(source, MaximumRanges, File: file, RequireResume: requireResume), work, _ => { }, report, token)
+        Action<DownloadProgress> report, CancellationToken token, bool requireResume = false, string? earlier = null) =>
+        await TryTransferAsync(new(source, MaximumRanges, File: file, RequireResume: requireResume, Earlier: earlier),
+            work, _ => { }, report, token)
             ?? throw new DownloadException("下载内容与浏览器中的文件不符。");
 
     private static async Task<string?> TryTransferAsync(MediaSource source, string work,
@@ -111,6 +112,9 @@ internal static class DirectMp4Downloader
         if (parallel is not null)
         {
             int count = (int)Math.Clamp(parallel.Length / MinimumRangeSize, 1, source.Ranges);
+            if (source.File is not null && !source.RequireResume && source.Earlier is { } earlier &&
+                parallel.Validator.EntityTag is not null)
+                Mp4ResumeCheckpoint.TryAdopt(work, earlier, GetFingerprint(parallel, count));
             var checkpoint = keepCheckpoint
                 ? Mp4ResumeCheckpoint.Open(work, GetFingerprint(parallel, count), parallel.Length, count, source.RequireResume)
                 : null;
@@ -251,6 +255,8 @@ internal static class DirectMp4Downloader
                 // Never restart the whole transfer after a disk error or a server request to back off.
                 var fatal = errors?.FirstOrDefault(error =>
                     error is not (DownloadException { RetryLater: false } or RangeRejectedException));
+                if (fatal is FileLinkRejectedException denied)
+                    denied.Restored = restored.Sum();
                 if (fatal is not null)
                     ExceptionDispatchInfo.Throw(fatal);
                 return rejected ? RangeResult.Rejected : RangeResult.Interrupted;
@@ -569,7 +575,7 @@ internal static class DirectMp4Downloader
             : new($"直链服务器没有返回完整文件（HTTP {(int)response.StatusCode}）。");
 
     private sealed record MediaSource(Uri Url, int Ranges, string? FileName = null, Uri? Referer = null,
-        string? UserAgent = null, BrowserFile? File = null, bool RequireResume = false);
+        string? UserAgent = null, BrowserFile? File = null, bool RequireResume = false, string? Earlier = null);
 
     private sealed record ParallelSource(MediaSource Media, Uri Url, long Length,
         RangeConditionHeaderValue Validator, string FileName);
@@ -580,6 +586,7 @@ internal static class DirectMp4Downloader
     internal sealed class FileLinkRejectedException(HttpStatusCode code) : Exception
     {
         public HttpStatusCode Code { get; } = code;
+        public long Restored { get; set; }
     }
 
     private sealed class TransferProgress
