@@ -246,8 +246,29 @@ async function setupFilePermission() {
   const permission = { permissions: ["downloads"] };
   const toggle = document.getElementById("allowDownloads");
   const hint = document.getElementById("captureHint");
+  const activity = document.getElementById("captureActivity");
+  async function showActivity() {
+    activity.textContent = "";
+    if (!toggle.checked) return;
+    const saved = await chrome.storage.local.get(null);
+    const count = Object.keys(saved).filter(key => key.startsWith("handoff:")).length;
+    if (count) {
+      activity.textContent = "SavePop 正在接管 " + count + " 个文件，进度和取消操作请看桌面端。";
+      return;
+    }
+    const result = (await chrome.storage.session.get("handoffResult")).handoffResult;
+    if (!result || Date.now() - result.at > 10 * 60 * 1000) return;
+    activity.textContent = ({
+      completed: "上次下载已保存到 SavePop，Edge 副本已停止。",
+      canceled: "上次下载已在 SavePop 中取消。",
+      browser: "上次下载已交回 Edge。",
+      blocked: "接管已停止，请查看 Edge 的安全提示。",
+      fallback: "上次未能接管，已恢复 Edge 下载。"
+    })[result.state] || "上次未能接管，请检查下载记录。";
+  }
   const update = async () => {
     toggle.checked = await chrome.permissions.contains(permission);
+    void showActivity().catch(() => {});
     hint.textContent = "授权后仅接管桌面设置中选中的格式。";
     if (!toggle.checked) return;
     try {
@@ -265,6 +286,10 @@ async function setupFilePermission() {
     }
   };
   await update();
+  chrome.storage.onChanged.addListener(changes => {
+    if (Object.keys(changes).some(key => key.startsWith("handoff:") || key === "handoffResult"))
+      void showActivity().catch(() => {});
+  });
   document.getElementById("capture").hidden = false;
   toggle.disabled = false;
   toggle.addEventListener("change", async event => {

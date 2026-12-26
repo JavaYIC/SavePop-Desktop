@@ -65,6 +65,18 @@
     return item?.startTime === job.startTime ? item : null;
   }
 
+  function releaseReason(item) {
+    if (!item) return null;
+    if ((item.danger && item.danger !== "safe") ||
+        ["FILE_BLOCKED", "FILE_VIRUS_INFECTED", "FILE_SECURITY_CHECK_FAILED", "SERVER_CERT_PROBLEM"].includes(item.error))
+      return "blocked";
+    if (item.state === "complete" || (item.state === "in_progress" && item.paused === false))
+      return "browser";
+    // A paused HTTP response can time out, disappear or be interrupted while
+    // SavePop's independent requests are still healthy. Keep the admitted job.
+    return null;
+  }
+
   // Serialize requests on a single native port. A long transfer does not spawn
   // a new host process on every poll. SavePop replies only with an opaque state.
   function exchange(port, message) {
@@ -98,9 +110,10 @@
         if (response.fileState !== "running") return response.fileState;
         await delay(1250);
         const item = await current(job);
-        if (!item || item.state !== "in_progress" || !item.paused || item.danger !== "safe") {
+        const reason = releaseReason(item);
+        if (reason) {
           await exchange(port, { action: "file-abort", transferId: job.transferId });
-          return "released";
+          return reason;
         }
         message = status;
       }
@@ -111,11 +124,20 @@
 
   async function settle(job, state) {
     const item = await current(job);
-    if (item?.state === "in_progress" && item.paused && item.danger === "safe" && state !== "released") {
-      if (state === "completed" || state === "canceled") await chrome.downloads.cancel(job.id);
-      else await chrome.downloads.resume(job.id);
+    const held = item?.state === "in_progress" && item.paused;
+    const restorable = item?.state === "interrupted" && item.canResume && item.error?.startsWith("NETWORK_");
+    if (item?.danger === "safe" && state !== "blocked" && state !== "browser") {
+      if (state === "completed" || state === "canceled") {
+        if (held) await chrome.downloads.cancel(job.id);
+      } else if (held || restorable) {
+        await chrome.downloads.resume(job.id);
+        state = "fallback";
+      }
     }
     await chrome.storage.local.remove(keyFor(job.id));
+    // Session-only feedback: no filenames, website names or download links.
+    if (chrome.storage.session)
+      await chrome.storage.session.set({ handoffResult: { state, at: Date.now() } });
   }
 
   async function monitor(job, entry) {

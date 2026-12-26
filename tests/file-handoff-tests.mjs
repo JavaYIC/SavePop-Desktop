@@ -152,3 +152,24 @@ test("lost acknowledgement and a worker restart reconcile the same task without 
   const replaced = await browser({ initial, change: { startTime: "new", paused: true } });
   assert.deepEqual(replaced.actions, []);
 });
+
+test("Edge interruption cannot cancel an independent desktop transfer, but a security block must stop it", async () => {
+  for (const during of [
+    item => { item.state = "interrupted"; item.error = "NETWORK_TIMEOUT"; item.paused = false; },
+    item => { item.startTime = "new"; }
+  ]) {
+    const view = await browser({ during });
+    await view.start();
+    assert.equal(view.sent.at(-1).action, "file-status");
+    assert.deepEqual(view.actions, ["pause"]);
+  }
+  const failed = await browser({ finish: "failed", during(item) {
+    Object.assign(item, { state: "interrupted", canResume: true, error: "NETWORK_FAILED", paused: false });
+  } });
+  await failed.start();
+  assert.deepEqual(failed.actions, ["pause", "resume"]);
+  const blocked = await browser({ during(item) { item.state = "interrupted"; item.error = "FILE_BLOCKED"; } });
+  await blocked.start();
+  assert.equal(blocked.sent.at(-1).action, "file-abort");
+  assert.deepEqual(blocked.actions, ["pause"]);
+});
