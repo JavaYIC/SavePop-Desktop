@@ -251,6 +251,7 @@
                 </StackPanel>
 
                 <ListBox x:Name="DownloadList" Grid.Row="1" Background="Transparent" BorderThickness="0"
+                         PreviewKeyDown="DownloadListKeyDown"
                          ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.CanContentScroll="True"
                          VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
                          VirtualizingPanel.ScrollUnit="Pixel" AutomationProperties.Name="下载列表">
@@ -288,6 +289,7 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="96" />
+                                        <ColumnDefinition Width="40" />
                                     </Grid.ColumnDefinitions>
                                     <Border Width="38" Height="38" Background="{Binding IconSurface}" CornerRadius="10"
                                             HorizontalAlignment="Left" VerticalAlignment="Center">
@@ -334,6 +336,21 @@
                                                 AutomationProperties.Name="在文件夹中显示"
                                                 Visibility="{Binding CanShowFile, Converter={StaticResource BoolVis}}" />
                                     </StackPanel>
+                                    <Button Grid.Column="4" Width="32" Height="32" Margin="8,0,0,0" Padding="0"
+                                            Click="RemoveDownload" AutomationProperties.Name="删除下载记录"
+                                            AutomationProperties.AcceleratorKey="Delete" ToolTip="删除记录，保留本地文件 (Delete)"
+                                            Content="&#xE74D;" FontFamily="{StaticResource Symbols}" FontSize="15">
+                                        <Button.Style>
+                                            <Style TargetType="Button" BasedOn="{StaticResource QuietButton}">
+                                                <Setter Property="Foreground" Value="{StaticResource Muted}" />
+                                                <Style.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter Property="Foreground" Value="{StaticResource Danger}" />
+                                                    </Trigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Button.Style>
+                                    </Button>
                                 </Grid>
                             </Border>
                         </DataTemplate>

@@ -26,6 +26,7 @@ public partial class MainWindow : Window
     private readonly SavePopSettingsStore settings;
     private readonly ObservableCollection<DownloadRow> rows = [];
     private readonly Dictionary<Guid, DownloadRow> byId = [];
+    private readonly HashSet<Guid> removing = [];
     private readonly ICollectionView view;
     private readonly SavePopUpdateService updateService;
     private readonly CancellationTokenSource windowLifetime = new();
@@ -659,6 +660,41 @@ public partial class MainWindow : Window
             DownloadFeedback.Visibility = Visibility.Collapsed;
         else
             ShowDownloadFeedback(result.Error ?? "无法取消此下载。", isError: true);
+    }
+
+    private async void RemoveDownload(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: DownloadRow row })
+            await ConfirmRemovalAsync(row);
+    }
+
+    private async void DownloadListKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Delete || Keyboard.Modifiers != ModifierKeys.None) return;
+        e.Handled = true;
+        if (e.IsRepeat) return;
+        // A focused row button can belong to a different item than the last selection.
+        var item = ItemsControl.ContainerFromElement(DownloadList, e.OriginalSource as DependencyObject);
+        var row = (item as ListBoxItem)?.DataContext as DownloadRow ?? DownloadList.SelectedItem as DownloadRow;
+        if (row is not null) await ConfirmRemovalAsync(row);
+    }
+
+    private async Task ConfirmRemovalAsync(DownloadRow row)
+    {
+        if (windowClosed || !removing.Add(row.Id)) return;
+        try
+        {
+            // Snapshot intent before the dialog. A retry must not inherit permission to cancel.
+            bool cancelActive = row.IsActive;
+            var dialog = new RemoveDownloadWindow(row.Title, cancelActive) { Owner = this };
+            if (dialog.ShowDialog() != true || windowClosed) return;
+            var result = await queue.RemoveAsync(row.Id, cancelActive, windowLifetime.Token);
+            if (windowClosed) return;
+            ShowDownloadFeedback(result.Ok ? "已删除下载记录，保留本地文件。" :
+                result.Error ?? "无法删除下载记录。", !result.Ok);
+        }
+        catch (OperationCanceledException) when (windowClosed) { }
+        finally { removing.Remove(row.Id); }
     }
 
     private async void RetryDownload(object sender, RoutedEventArgs e)

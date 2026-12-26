@@ -130,6 +130,11 @@ internal static partial class DesktopChecks
                 window.Width = width;
                 window.Height = height;
                 window.UpdateLayout();
+                var removeButton = ActionFor(first.Id, "删除下载记录");
+                var showFileButton = ActionFor(first.Id, "在文件夹中显示");
+                Check(Fits(removeButton, window) && removeButton.ActualWidth >= 30 &&
+                    showFileButton.TranslatePoint(new Point(showFileButton.ActualWidth, 0), window).X <
+                    removeButton.TranslatePoint(new Point(), window).X, $"delete and show file buttons fit at {width}");
                 Check(new FrameworkElement[] { url, search, add, audio, ActionFor(first.Id, extract), Get<Button>("FolderButton") }
                     .All(control => Fits(control, window)) && url.ActualWidth >= 185 &&
                     url.TranslatePoint(new Point(url.ActualWidth, 0), window).X <= audio.TranslatePoint(new Point(), window).X &&
@@ -320,6 +325,32 @@ internal static partial class DesktopChecks
                 ActionFor(localAudio.Id, "在文件夹中显示").IsVisible, "audio result can be located and cannot recurse");
             search.Text = "M4A";
             Check(list.Items.Count == 1 && ((DownloadRow)list.Items[0]).Id == localAudio.Id, "search by output format");
+            var removeAudio = ActionFor(localAudio.Id, "删除下载记录");
+            AnswerRemoval(window, localAudio, false, () => Click(removeAudio));
+            Check(list.Items.Count == 1 && File.Exists(localAudio.FilePath), "dismissal leaves the selected record intact");
+            AnswerRemoval(window, localAudio, true, () => Click(removeAudio));
+            Wait(() => list.Items.Count == 0 && Get<StackPanel>("EmptyState").IsVisible &&
+                window.CompletedCount.Text == "2", "removal refreshes filtered results and completed count");
+            Check(File.Exists(localAudio.FilePath) && File.Exists(first.FilePath) && search.Text == "M4A",
+                "delete preserves source file, audio and current filter");
+            search.Clear();
+            list.SelectedItem = retryRow;
+            AnswerRemoval(window, retryRow, true, () => list.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice,
+                PresentationSource.FromVisual(list), Environment.TickCount, Key.Delete)
+            { RoutedEvent = Keyboard.PreviewKeyDownEvent }));
+            Wait(() => list.Items.Count == 4 && list.Items.Cast<DownloadRow>().All(r => r.Id != failed.Id),
+                "Delete key removes only the selected failed task");
+            activeTab.IsChecked = true;
+            Check(!showFailed.IsVisible, "removing last failure hides the shortcut");
+            url.Text = $"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/remove.mp4";
+            Click(add);
+            Wait(() => list.Items.Count == 1 && add.IsEnabled, "active task to remove");
+            var running = (DownloadRow)list.Items[0];
+            AnswerRemoval(window, running, false, () => Click(ActionFor(running.Id, "删除下载记录")));
+            Check(running.CanCancel, "dismissal does not cancel an active task");
+            AnswerRemoval(window, running, true, () => Click(ActionFor(running.Id, "删除下载记录")));
+            Wait(() => list.Items.Count == 0 && window.AllCount.Text == "4" && window.ActiveCount.Text == "0" &&
+                queue.Snapshot().All(row => row.Id != running.Id), "stop and remove leaves no canceled row");
         }
         finally
         {
@@ -328,6 +359,24 @@ internal static partial class DesktopChecks
         }
         CheckPostWindow(run, ffmpeg);
         CheckLongHistory(run, media, first);
+    }
+
+    private static void AnswerRemoval(MainWindow window, DownloadRow row, bool confirm, Action open)
+    {
+        bool matched = false;
+        window.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+        {
+            var dialog = window.OwnedWindows.OfType<RemoveDownloadWindow>().Single();
+            matched = dialog.ItemTitle.Text == row.Title && dialog.Back.IsCancel &&
+                (string)dialog.Confirm.Content == (row.IsActive ? "停止并删除" : "删除记录") &&
+                Fits(dialog.Back, dialog) && Fits(dialog.Confirm, dialog);
+            if (matched && confirm)
+                Click(dialog.Confirm);
+            else
+                dialog.Close();
+        });
+        open();
+        Check(matched, "confirmation identifies the exact row and action");
     }
 
     private static void CheckPluginPage(MainWindow window, DownloadQueue queue, string run)
