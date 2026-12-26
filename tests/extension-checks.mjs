@@ -128,6 +128,80 @@ const article = "https://www.zhihu.com/tardis/zm/art/659354500";
 const second = "1692683371455717376";
 const fourth = "1692681324257824768";
 const lens = id => "https://www.zhihu.com/video/" + id;
+
+// The pin player mounts a video wrapper and a separate, full-size controls layer.
+// The two layers share a grandparent, not a parent. Avoid depending on hashed classes.
+function pinFixture() {
+  const url = "https://www.zhihu.com/pin/2088240063423460530";
+  const video = new TestVideo();
+  const videos = [video];
+  const view = detailFixture(url + "?page=video_pin&scene=share", context.SavePopMedia.zhihuCard, videos);
+  const controls = { closest: () => null, contains: () => false };
+  const toolbar = { ...controls };
+  const link = { href: url, closest: () => post };
+  const localVideos = [video];
+  const post = {
+    contains: () => true,
+    getBoundingClientRect: () => ({ left: 40, top: 8, right: 680, bottom: 780, width: 640, height: 772 }),
+    querySelectorAll: selector => selector === "video" ? localVideos : [link]
+  };
+  video.closest = selector => selector === ".PinItem" ? post : null;
+  video.getBoundingClientRect = view.player.getBoundingClientRect;
+  video.parentElement = { contains: () => false, parentElement: view.player };
+  view.player.parentElement = post;
+  view.player.contains = item => item === controls || item === video;
+  let hit = controls;
+  view.document.elementFromPoint = () => hit;
+  view.document.elementsFromPoint = () => [hit, controls, video];
+  return { ...view, video, videos, localVideos, link, url, controls, toolbar, pointAt(item) { hit = item; } };
+}
+
+test("Zhihu pin shows over separate poster controls, stays clickable and uses the canonical pin URL", async () => {
+  const view = pinFixture();
+  assert.equal(view.visible(), false);
+  view.move(225, 120);
+  assert.equal(view.visible(), true);
+  view.move(610, 90);
+  assert.equal(view.visible(), true);
+  await view.listeners.click({ isTrusted: true, preventDefault() {}, stopPropagation() {} });
+  assert.deepEqual(view.downloads.map(m => m.url), [view.url]);
+  view.move(715, 120);
+  assert.equal(view.visible(), false);
+});
+
+test("Zhihu pin rejects an overlapping post toolbar, unrelated overlays and protected videos", () => {
+  const view = pinFixture();
+  view.pointAt(view.toolbar);
+  view.move(310, 315);
+  assert.equal(view.visible(), false);
+  view.pointAt(view.controls);
+  view.move(310, 315);
+  assert.equal(view.visible(), true);
+  view.video.mediaKeys = {};
+  view.listeners.encrypted();
+  view.flush();
+  assert.equal(view.visible(), false);
+});
+
+test("Zhihu pin distinguishes the main post from another player and rejects recycled or ambiguous pins", async () => {
+  const view = pinFixture();
+  const recommended = new TestVideo();
+  recommended.getBoundingClientRect = () => ({ left: 40, top: 530, right: 680, bottom: 890, width: 640, height: 360 });
+  view.videos.push(recommended);
+  view.move(200, 140);
+  assert.equal(view.visible(), true);
+  assert.equal(view.inspect().url, view.url);
+  view.link.href = "https://www.zhihu.com/pin/1234567890123456789";
+  await view.listeners.click({ isTrusted: true, preventDefault() {}, stopPropagation() {} });
+  assert.equal(view.downloads.length, 0);
+  view.move(210, 140);
+  assert.equal(view.visible(), false);
+  view.link.href = view.url;
+  view.localVideos.push(new TestVideo());
+  view.move(215, 140);
+  assert.equal(view.visible(), false);
+});
+
 function cardFixture(id, source) {
   const selector = context.SavePopMedia.zhihuCard;
   const view = detailFixture(article, selector);

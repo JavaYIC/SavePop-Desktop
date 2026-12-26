@@ -94,12 +94,30 @@
     return media instanceof HTMLVideoElement ? media : media?.querySelector("video");
   }
 
+  function currentPinVideo(video) {
+    const item = video?.closest(".PinItem");
+    if (!item) return videos.length === 1 && !document.querySelector(".PinItem");
+    // A pin URL downloads its first video. Only use it for the unique video of this post,
+    // ignoring other players in recommendations without ever submitting them as this pin.
+    const players = item.querySelectorAll("video");
+    if (players.length !== 1 || players[0] !== video) return false;
+    const links = item.querySelectorAll('a[href*="/pin/"]');
+    if (!links.length) return videos.length === 1;
+    const path = location.pathname.replace(/\/$/, "");
+    for (const link of links) {
+      if (link.closest(".PinItem") !== item) continue;
+      const url = SavePopMedia.webUrl(link.href);
+      if (url?.origin === location.origin && url.pathname.replace(/\/$/, "") === path) return true;
+    }
+    return false;
+  }
+
   function information(media) {
     if (!media?.isConnected) return null;
     const video = videoIn(media);
     if (video?.mediaKeys) return null;
     const card = zhihu ? media.closest(SavePopMedia.zhihuCard) : null;
-    if (zhihu && !card && /^\/pin\//.test(location.pathname) && videos.length > 1) return null;
+    if (zhihu && !card && /^\/pin\//.test(location.pathname) && !currentPinVideo(video)) return null;
     const url = SavePopMedia.downloadAddress(location.href, video?.currentSrc || video?.src, card);
     return url ? { url, title: card?.getAttribute("data-name") || document.title } : null;
   }
@@ -144,6 +162,19 @@
     return display.visibility === "visible" && Number(display.opacity) > 0 && Boolean(information(media));
   }
 
+  // Zhihu puts its full-size controls and video in separate nested layers. Their
+  // nearest common container must match the video, not the entire post or a dialog.
+  function overZhihuControls(video, hit) {
+    for (let box = video.parentElement; box && box !== document.body && box !== document.documentElement;
+      box = box.parentElement) {
+      if (!box.contains(hit)) continue;
+      const outer = box.getBoundingClientRect();
+      const inner = video.getBoundingClientRect();
+      return ["top", "right", "bottom", "left"].every(side => Math.abs(outer[side] - inner[side]) <= 4);
+    }
+    return false;
+  }
+
   function underPointer() {
     if (!pointer) return null;
     // Hit-test again after scrolling or a player swap, even without a mouse move.
@@ -167,7 +198,8 @@
     for (const media of videos) {
       // Custom controls often sit beside the video inside the player.
       if (atPointer(media) && (hit.contains(media) ||
-          (media.parentElement !== document.body && media.parentElement?.contains(hit)))) return media;
+          (media.parentElement !== document.body && media.parentElement?.contains(hit)) ||
+          (zhihu && overZhihuControls(media, hit)))) return media;
     }
     return null;
   }

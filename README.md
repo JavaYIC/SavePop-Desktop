@@ -38,6 +38,8 @@ YouTube 的 HLS 下载最多并行请求 4 个分片。遇到临时网络故障�
 
 ## 知乎想法、回答和文章
 
+在知乎单视频想法详情页，把鼠标移到视频封面或播放器控件上即可看到「下载」，无需先点播放。SavePop 会按这条想法的地址获取画质清单。鼠标移到正文工具栏或离开视频时，按钮会隐藏。
+
 在 Edge 浏览知乎文章或回答时，悬停在带独立视频编号的卡片上，点「下载」即可保存这一段，无需先播放。扩展把该段的独立视频地址交给桌面端，网页当前的播放清晰度不影响下载。想要最高档，请将桌面端画质设为「最高可用画质」。无法唯一识别的卡片不会自动下载第一段，可用下方的「选择下载」。
 
 粘贴公开的想法（/pin/）、具体回答（/question/…/answer/…）或专栏文章（zhuanlan.zhihu.com/p/…）链接，回车下载正文中的第一段视频。需要其他段落时，在桌面端点「选择下载」或按 Ctrl+Enter，按原文顺序勾选。悬停在选项上可查看标题和分辨率。
@@ -108,6 +110,8 @@ Instagram、Twitter/X、TikTok 和 Pinterest 的帖子可用内置的「选择�
 Windows 上准备 .NET 10 SDK、Node.js、FFmpeg 和 FFprobe 后，运行 `./scripts/verify.ps1`。使用带 libmp3lame 和 libopus 的 FFmpeg，将 FFprobe 放在同目录或 PATH 中。脚本会检查格式、严格构建、管道、队列、媒体、WPF 界面与扩展，使用临时数据和回环服务器。WPF 检查在 `.local/qa/desktop` 下生成不同窗口尺寸的预览。可通过 `-Node` 和 `-Ffmpeg` 显式指定工具路径。
 
 运行 `node tests/browser-smoke.mjs --hover-only` 可在临时 Edge 配置里检查按钮的显示、隐藏、位置和动效。它会启动本地测试页，不会提交下载任务。
+
+运行 `node tests/browser-smoke.mjs --zhihu-pin` 可在临时 Edge 配置里验证知乎想法的分层播放器、按钮点击和帖子地址。测试使用本地模拟页面并在临时扩展内校验消息，不会访问知乎或调用正常使用的下载队列。
 
 运行 `node tests/browser-smoke.mjs --reload` 可在临时扩展副本上模拟版本升级，检查 Edge 自动重载和悬浮按钮。测试只刷新回环测试页，不会修改当前 Edge 配置。
 

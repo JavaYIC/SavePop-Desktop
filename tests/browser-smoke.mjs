@@ -8,15 +8,24 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
-// Usage: node tests/browser-smoke.mjs [--hover-only | loopback fixture URL] [browser executable] [--audio]
+// Usage: node tests/browser-smoke.mjs [--hover-only | --zhihu-pin | --reload | loopback fixture URL] [browser executable] [--audio]
 const audio = process.argv.includes("--audio");
 const [address, browserPath] = process.argv.slice(2).filter(arg => arg !== "--audio");
 const reloadCheck = address === "--reload";
-const hoverOnly = address === "--hover-only" || reloadCheck;
+const pinCheck = address === "--zhihu-pin";
+const pin = "https://www.zhihu.com/pin/2088240063423460530";
+const hoverOnly = address === "--hover-only" || reloadCheck || pinCheck;
 if (audio) assert.ok(address && !hoverOnly && process.env.SAVEPOP_DATA_DIR && process.env.SAVEPOP_DOWNLOADS_DIR,
   "Run the popup check with an isolated test desktop, profile and local fixture");
 const server = hoverOnly && createServer((_, response) => {
   response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+  if (pinCheck) return response.end(`<!doctype html><title>Pin fixture</title>
+    <style>body{margin:64px;min-height:1500px} video{display:block;background:#37314b}
+    .PinItem,.player{position:relative;width:480px}.controls,.poster{position:absolute;inset:0}
+    .toolbar{position:absolute;top:232px;width:480px;height:38px}</style>
+    <div class="PinItem"><div class="player"><div><video width="480" height="270"></video></div>
+    <div class="controls"><div class="poster"></div></div></div>
+    <a href="${pin}">Pin</a><div class="toolbar"></div></div>`);
   response.end(`<!doctype html><style>body{margin:64px;min-height:1500px}
     video{background:#37314b;display:block}</style><video width="480" height="270"></video>`);
 });
@@ -33,9 +42,22 @@ const executable = browserPath || path.join(
 const sourceExtension = fileURLToPath(new URL("../extension", import.meta.url));
 const temp = path.resolve(tmpdir());
 const profile = await mkdtemp(path.join(temp, "savepop-browser-test-"));
-const extension = reloadCheck ? path.join(profile, "test-extension") : sourceExtension;
-if (reloadCheck) {
+const extension = reloadCheck || pinCheck ? path.join(profile, "test-extension") : sourceExtension;
+if (reloadCheck || pinCheck) {
   await cp(sourceExtension, extension, { recursive: true });
+}
+if (pinCheck) {
+  // Only the temporary test copy receives the synthetic page URL. Run the actual
+  // content script and capture its message locally instead of calling a user's host.
+  const file = path.join(extension, "floating.js");
+  const script = await readFile(file, "utf8");
+  await writeFile(file, `((location) => {\n${script}\n})(new URL("${pin}?page=video_pin&scene=share"));`);
+  await writeFile(path.join(extension, "background.js"), `
+    chrome.runtime.onMessage.addListener((m, sender, reply) => {
+      reply({ ok: m.action === "download" && m.url === "${pin}" && m.title === "Pin fixture" });
+    });`);
+}
+if (reloadCheck) {
   const file = path.join(extension, "floating.js");
   const script = await readFile(file, "utf8");
   await writeFile(file, script.replace('panel.dataset.savepopFloating = "";',
@@ -256,6 +278,15 @@ try {
   assert.equal((await evaluate(readButton)).state, "", "untrusted click ignored");
 
   if (hoverOnly) {
+    if (pinCheck) {
+      assert.equal(await evaluate('document.querySelector("video").paused'), true);
+      for (const type of ["mousePressed", "mouseReleased"])
+        await cdp.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+      await waitFor(async () => (await evaluate(readButton)).state === "success", "canonical pin message");
+      await move(player.x, player.y + 210);
+      await hidden();
+      console.log("Zhihu nested controls, hover-to-click, canonical pin message and overlapping toolbar passed.");
+    }
     if (address === "--hover-only") {
       await toggleSite(targets, true);
       await hidden();
