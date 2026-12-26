@@ -70,6 +70,7 @@ public sealed class DownloadQueue : IAsyncDisposable
         public Task? Execution { get; set; }
         public Task? Cancellation { get; set; }
         public bool UserCanceled { get; set; }
+        public TaskCompletionSource<BridgeReply>? Removal { get; set; }
     }
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -160,7 +161,13 @@ public sealed class DownloadQueue : IAsyncDisposable
                 .ToArray();
             var snapshot = new DownloadState[orderedIds.Length];
             for (int i = 0; i < orderedIds.Length; i++)
-                snapshot[i] = history[orderedIds[i]];
+            {
+                var row = history[orderedIds[i]];
+                // A local extraction cannot be retried from its URL once the source row is gone.
+                snapshot[i] = row.CanRetry && row.SourceVideoId is { } source && !history.ContainsKey(source)
+                    ? row with { CanRetry = false, Detail = "原视频记录已删除，无法重试提取音频。" }
+                    : row;
+            }
             return snapshot;
         }
     }
@@ -442,28 +449,78 @@ public sealed class DownloadQueue : IAsyncDisposable
             if (!active.TryGetValue(id, out var job) || job.UserCanceled || closing || shutdown is not null)
                 return new(false, "此任务目前无法取消。");
 
-            job.UserCanceled = true;
             if (job.PendingNode is { } node)
             {
-                pending.Remove(node);
-                RemoveActiveJob(job);
-                job.Stop.Dispose();
+                DropPending(node);
                 SetTerminalState(job, DownloadStatus.Canceled, "已取消下载。");
                 PersistTerminalStates();
             }
             else
-            {
-                history[id] = history[id] with
-                {
-                    Status = DownloadStatus.Canceling,
-                    Detail = "正在取消",
-                    BytesPerSecond = null,
-                    EstimatedRemaining = null
-                };
-                job.Cancellation = job.Stop.CancelAsync();
-            }
+                CancelRunning(job);
         }
         NotifyChanged();
+        return new(true);
+    }
+
+    private void DropPending(LinkedListNode<Job> node)
+    {
+        pending.Remove(node);
+        RemoveActiveJob(node.Value);
+        node.Value.Stop.Dispose();
+    }
+
+    private void CancelRunning(Job job)
+    {
+        job.UserCanceled = true;
+        history[job.Id] = history[job.Id] with
+        {
+            Status = DownloadStatus.Canceling,
+            Detail = "正在取消",
+            BytesPerSecond = null,
+            EstimatedRemaining = null
+        };
+        job.Cancellation = job.Stop.CancelAsync();
+    }
+
+    // Only the desktop can request removal. Never pass a downloaded file path to the delete operation.
+    public async Task<BridgeReply> RemoveAsync(Guid id, bool cancelActive = false, CancellationToken cancellationToken = default)
+    {
+        Task<BridgeReply>? completion = null;
+        var result = await ScheduleAsync(() =>
+        {
+            if (CheckReady() is { } blocked) return blocked;
+            if (!active.TryGetValue(id, out var job)) return RemoveRecord(id);
+            if (!cancelActive) return new(false, "任务仍在进行，请先确认取消下载。");
+            if (job.PendingNode is { } node)
+            {
+                var saved = RemoveRecord(id);
+                if (saved.Ok) DropPending(node);
+                return saved;
+            }
+
+            // Leave the row and slot in place while the worker can still report progress.
+            job.Removal ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+            completion = job.Removal.Task;
+            if (!job.UserCanceled) CancelRunning(job);
+            return new(true);
+        }, cancellationToken).ConfigureAwait(false);
+        return completion is null ? result : await completion.ConfigureAwait(false);
+    }
+
+    private BridgeReply RemoveRecord(Guid id)
+    {
+        if (!history.Remove(id, out var row)) return new(false, "此下载记录已不存在。");
+        try
+        {
+            SaveHistory();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            history.Add(id, row);
+            return new(false, "删除未保存，记录已保留。请检查目录权限和磁盘空间。");
+        }
+        orderedIds = null;
+        retrySources.Remove(id);
         return new(true);
     }
 
@@ -628,10 +685,12 @@ public sealed class DownloadQueue : IAsyncDisposable
                 SetTerminalState(job, DownloadStatus.Failed, error ?? "下载失败，请重试。",
                     requiresYouTubeSignIn: requiresYouTubeSignIn);
 
-            PersistTerminalStates();
+            var removal = job.Removal is null ? null : RemoveRecord(job.Id);
+            if (removal is not { Ok: true }) PersistTerminalStates();
             RemoveActiveJob(job);
             running--;
             StartPendingJobs();
+            if (removal is not null) job.Removal!.SetResult(removal);
         }
 
         try
@@ -988,9 +1047,7 @@ public sealed class DownloadQueue : IAsyncDisposable
             while (pending.First is { } node)
             {
                 var job = node.Value;
-                pending.RemoveFirst();
-                RemoveActiveJob(job);
-                job.Stop.Dispose();
+                DropPending(node);
                 SetTerminalState(job, DownloadStatus.Failed, "应用已关闭，下载已中断。");
             }
             if (needsSave)

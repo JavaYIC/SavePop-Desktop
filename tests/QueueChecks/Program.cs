@@ -20,6 +20,8 @@ try
     await CheckShutdown();
     await ConcurrentWork();
     await CheckPersistence();
+    await RemoveHistory();
+    await RemoveActive();
 }
 finally
 {
@@ -235,6 +237,98 @@ async Task ConcurrentWork()
         while (Find(id).Status != status)
             await Task.Delay(10, timeout.Token);
     }
+}
+
+async Task RemoveHistory()
+{
+    var directory = root.CreateSubdirectory("history-removal").FullName;
+    var path = Path.Combine(directory, "downloads.json");
+    var file = Path.Combine(directory, "saved.mp4");
+    File.WriteAllText(file, "original media");
+    var video = Row("saved", DownloadStatus.Completed) with { FilePath = file };
+    var failed = Row("failed");
+    var canceled = Row("canceled", DownloadStatus.Canceled);
+    var audio = Row("audio") with
+    {
+        Url = video.Url,
+        SourceVideoId = video.Id,
+        Preferences = new DownloadPreferences(directory) { AudioFormat = "mp3" }
+    };
+    File.WriteAllText(path, JsonSerializer.Serialize(new[] { failed, video, canceled, audio }, json));
+    await using (var queue = Open(directory))
+    {
+        var before = queue.Snapshot();
+        Check(before.Single(r => r.Id == audio.Id).CanRetry, "local audio initially retains retry action");
+        Check(queue.TryBeginUpdate() && !(await queue.RemoveAsync(failed.Id)).Ok, "no removal during update");
+        queue.EndUpdate();
+        Check(queue.TryBeginClose(false) && !(await queue.RemoveAsync(video.Id)).Ok, "no removal during shutdown");
+        queue.EndClose();
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Check(!(await queue.RemoveAsync(failed.Id)).Ok && before.SequenceEqual(queue.Snapshot()),
+                "failed deletion restores record, retry and sort order");
+        }
+        int changes = 0;
+        queue.Changed += () => Interlocked.Increment(ref changes);
+        var repeats = await Task.WhenAll(queue.RemoveAsync(failed.Id), queue.RemoveAsync(failed.Id));
+        Check(repeats.Count(r => r.Ok) == 1 && changes == 1 && !(await queue.RetryAsync(failed.Id)).Ok,
+            "repeated deletion commits once and prevents retry");
+        Check((await queue.RemoveAsync(video.Id)).Ok && File.ReadAllText(file) == "original media" &&
+            queue.Snapshot().Single(r => r.Id == audio.Id) is { CanRetry: false, Status: DownloadStatus.Failed },
+            "deleting source keeps local files and independent audio history");
+        Check((await queue.RemoveAsync(canceled.Id)).Ok, "canceled entry removable");
+    }
+    await using var reopened = Open(directory);
+    Check(reopened.Snapshot() is [{ CanRetry: false } remaining] && remaining.Id == audio.Id &&
+        reopened.HistoryWarning is null, "removed rows stay deleted and orphaned audio cannot retry after restart");
+    Check((await reopened.RemoveAsync(audio.Id)).Ok && reopened.Snapshot().Count == 0 &&
+        File.ReadAllText(path) == "[]" && File.Exists(file), "last row removed without deleting media");
+}
+
+async Task RemoveActive()
+{
+    var directory = root.CreateSubdirectory("active-removal").FullName;
+    var path = Path.Combine(directory, "downloads.json");
+    await using var queue = Open(directory);
+    foreach (var name in new[] { "running", "queued", "last" })
+        Check((await queue.EnqueueAsync(new(origin + "/" + name + ".mp4"))).Ok, "admit " + name);
+    DownloadState Find(string name) => queue.Snapshot().Single(r => r.Url.EndsWith("/" + name + ".mp4"));
+    var running = Find("running");
+    var queued = Find("queued");
+    Check(!(await queue.RemoveAsync(running.Id)).Ok && !(await queue.RemoveAsync(queued.Id)).Ok,
+        "ordinary record deletion cannot silently cancel active jobs");
+    using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+    {
+        Check(!(await queue.RemoveAsync(queued.Id, cancelActive: true)).Ok && Find("queued").Status == DownloadStatus.Queued,
+            "locked history leaves pending task in queue");
+    }
+    Check((await queue.RemoveAsync(queued.Id, cancelActive: true)).Ok &&
+        (await queue.EnqueueAsync(new(queued.Url))).Ok, "remove a pending job and allow the same URL again");
+    Check((await queue.RemoveAsync(running.Id, cancelActive: true).WaitAsync(TimeSpan.FromSeconds(5))).Ok &&
+        queue.Snapshot().All(r => r.Id != running.Id && r.Id != queued.Id), "remove running task after worker stops");
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+    while (Find("last").Status == DownloadStatus.Queued) await Task.Delay(10, timeout.Token);
+    Check(Find("queued").Status == DownloadStatus.Queued &&
+        (await queue.EnqueueAsync(new(running.Url))).Ok, "running removal releases slot in FIFO order and permits resubmission");
+    var retryId = Find("running").Id;
+    Check(queue.Cancel(retryId).Ok, "canceled task for concurrent retry");
+    var retry = queue.RetryAsync(retryId);
+    var remove = queue.RemoveAsync(retryId);
+    await Task.WhenAll(retry, remove);
+    Check(retry.Result.Ok != remove.Result.Ok && queue.Snapshot().Any(row => row.Id == retryId) == retry.Result.Ok,
+        "a stale delete never cancels a concurrent retry");
+    var last = Find("last");
+    using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+    {
+        var blocked = await queue.RemoveAsync(last.Id, cancelActive: true).WaitAsync(TimeSpan.FromSeconds(5));
+        Check(!blocked.Ok && Find("last") is { Status: DownloadStatus.Canceled, CanRetry: true },
+            "worker stopped but record retained if deletion cannot be saved");
+    }
+    await queue.DisposeAsync();
+    await using var reopened = Open(directory);
+    Check(reopened.Snapshot().All(r => r.Id != running.Id && r.Id != queued.Id) &&
+        reopened.Snapshot().Single(r => r.Id == last.Id).Status == DownloadStatus.Canceled,
+        "shutdown and recovery do not recreate removed downloads");
 }
 
 static void Check(bool passed, string message)
