@@ -28,7 +28,10 @@ async function browser({ change = {}, rules = defaults, finish = "completed", in
     onCreated: signal(), onChanged: signal(), search: async () => [{ ...item }],
     pause: async () => { if (pauseError) throw new Error("finished"); actions.push("pause"); item.paused = true; },
     resume: async () => { actions.push("resume"); item.paused = false; },
-    cancel: async () => { actions.push("cancel"); item.state = "interrupted"; }
+    cancel: async id => {
+      if (id !== item.id) { actions.push("renewal"); return; }
+      actions.push("cancel"); item.state = "interrupted";
+    }
   };
   const chrome = {
     storage: { local: {
@@ -52,7 +55,7 @@ async function browser({ change = {}, rules = defaults, finish = "completed", in
                 during?.(item);
                 if (lost) return onDisconnect.send();
                 onMessage.send({ ok: true, fileState: "running" });
-              } else onMessage.send({ ok: true, fileState: finish });
+              } else onMessage.send({ ok: true, fileState: typeof finish === "function" ? finish(request) : finish });
             });
           }
         };
@@ -172,4 +175,68 @@ test("Edge interruption cannot cancel an independent desktop transfer, but a sec
   await blocked.start();
   assert.equal(blocked.sent.at(-1).action, "file-abort");
   assert.deepEqual(blocked.actions, ["pause"]);
+});
+
+const official = "https://www.marvelousdesigner.com/products/download";
+const name = "MarvelousDesigner_Personal_2026_2_171_Installer.exe";
+const label = "Download 2026.2.171.62392 for Windows";
+const original = "https://installer.marvelousdesigner.com/" + name;
+const ticket = { filename: name, referrer: official, url: original, finalUrl: original + "?first" };
+const sender = { id: "extension", tab: { id: 3 }, frameId: 0, documentId: "approved-document", url: official };
+const source = { action: "installer-source", key: "same-click", label };
+
+test("only a trusted click on the exact Windows button authorizes the same document to renew", () => {
+  const listeners = [], sent = [];
+  const onMessage = signal();
+  const window = {}; window.top = window;
+  const env = { location: { href: official }, window, crypto, URL,
+    document: { addEventListener(type, fn) { if (type === "click") listeners.push(fn); } },
+    chrome: { runtime: { id: "extension", onMessage, sendMessage: async msg => sent.push(msg) } } };
+  vm.runInNewContext(targets, env);
+  vm.runInNewContext(script, env);
+  let clicks = 0;
+  const button = { localName: "button", getAttribute: () => label, isConnected: true, click() { clicks++; } };
+  const event = { isTrusted: false, composedPath: () => [button] };
+  for (const fn of listeners) fn(event);
+  assert.equal(sent.length, 0);
+  for (const fn of listeners) fn({ ...event, isTrusted: true });
+  assert.equal(sent.length, 1);
+  const message = { action: "installer-refresh", key: sent[0].key };
+  onMessage.send({ ...message, key: "stale" }, sender, () => {});
+  onMessage.send(message, sender, () => {});
+  button.isConnected = false;
+  onMessage.send(message, sender, () => {});
+  assert.equal(clicks, 1);
+});
+
+test("a renewed server URL is returned on the existing transfer, never a second queue entry", async () => {
+  const view = await browser({ change: ticket, finish: m => m.action === "file-status" ? "renew" : "completed" });
+  const { chrome } = view.env;
+  chrome.runtime.onMessage.send(source, sender);
+  chrome.tabs = { async sendMessage(tab, message, opts) {
+    assert.equal(opts.documentId, sender.documentId);
+    assert.equal(tab, sender.tab.id);
+    assert.equal(message.key, source.key);
+    view.downloads.onCreated.send({ ...sample, ...ticket, id: 21, filename: name.replace(".exe", " (1).exe"),
+      finalUrl: original + "?fresh" });
+    return true;
+  } };
+  await view.start();
+  assert.deepEqual(view.actions, ["pause", "renewal", "cancel"]);
+  const [start, renewal] = view.sent.filter(m => ["file", "file-renew"].includes(m.action));
+  assert.equal(start.canRenew, true);
+  assert.equal(start.transferId, renewal.transferId);
+  assert.equal(renewal.url, original + "?fresh");
+  assert.ok(view.records.every(record => !/https|first|fresh|Installer|same-click/.test(record)));
+});
+
+test("a different edition, untrusted origin, subframe or missing signed URL never contacts a page", async () => {
+  for (const [from, change] of [[{ ...sender, url: "https://example.org" }, ticket],
+    [{ ...sender, frameId: 1 }, ticket], [sender, { ...ticket, filename: "other.exe" }],
+    [sender, { ...ticket, finalUrl: original }], [sender, { ...ticket, finalUrl: sample.finalUrl }]]) {
+    const view = await browser({ change });
+    view.env.chrome.runtime.onMessage.send(source, from);
+    await view.start();
+    assert.ok(!view.sent.find(m => m.action === "file").canRenew);
+  }
 });

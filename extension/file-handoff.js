@@ -1,6 +1,17 @@
 "use strict";
 
 (() => {
+  const installerHost = "https://installer.marvelousdesigner.com";
+  function installerPage(value) {
+    const page = SavePopMedia.webUrl(value);
+    return page?.origin === "https://www.marvelousdesigner.com" && /^\/products\/download\/?$/.test(page.pathname);
+  }
+
+  function installerName(label) {
+    const match = /^Download (\d{4})\.(\d{1,4})\.(\d{1,6})\.\d{1,8} for Windows$/.exec(label);
+    return match && "MarvelousDesigner_Personal_" + match.slice(1).join("_") + "_Installer.exe";
+  }
+
   // A trusted Shift-click opts out once. Never intercept page clicks or send a
   // media request from this script. Strip query strings before leaving the tab.
   if (typeof document !== "undefined") {
@@ -13,6 +24,31 @@
     }
     document.addEventListener("click", bypass, true);
     document.addEventListener("auxclick", bypass, true);
+    // This installer has short-lived URLs and two Windows buttons with the same label.
+    // Retain the actual clicked button, never choose another edition or an arbitrary selector.
+    if (typeof window !== "undefined" && window === window.top && installerPage(location.href)) {
+      let original;
+      document.addEventListener("click", event => {
+        if (!event.isTrusted || event.shiftKey || !chrome.runtime?.id) return;
+        const button = event.composedPath().find(node => node?.localName === "button");
+        const label = button?.getAttribute("aria-label");
+        if (!installerName(label)) return;
+        original = { button, label, key: crypto.randomUUID() };
+        chrome.runtime.sendMessage({ action: "installer-source", label, key: original.key }).catch(() => {});
+      }, true);
+      chrome.runtime.onMessage.addListener((message, sender, reply) => {
+        if (sender.id !== chrome.runtime.id || message?.action !== "installer-refresh") return false;
+        if (!original || message.key !== original.key || !installerPage(location.href) ||
+            !original.button.isConnected || original.button.disabled ||
+            original.button.getAttribute("aria-label") !== original.label) {
+          reply(false);
+          return false;
+        }
+        original.button.click();
+        reply(true);
+        return false;
+      });
+    }
     return;
   }
 
@@ -20,9 +56,18 @@
   const busy = new Set();
   const keyFor = id => "handoff:" + id;
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const renewals = new Map();
+  let clicked;
   let skip;
   chrome.runtime.onMessage.addListener((message, sender) => {
-    if (sender.id !== chrome.runtime.id || !sender.tab || message?.action !== "file-bypass") return false;
+    if (sender.id !== chrome.runtime.id || !sender.tab) return false;
+    if (message?.action === "installer-source" && sender.frameId === 0 && sender.documentId &&
+        installerPage(sender.url) && installerName(message.label) && typeof message.key === "string") {
+      clicked = { tab: sender.tab.id, documentId: sender.documentId, key: message.key,
+        name: installerName(message.label), until: Date.now() + 30000 };
+      return false;
+    }
+    if (message?.action !== "file-bypass") return false;
     const origin = SavePopMedia.webUrl(sender.url)?.origin;
     if (origin) skip = { origin, path: SavePopMedia.webUrl(message.path)?.href, until: Date.now() + 6000 };
     return false;
@@ -58,6 +103,56 @@
         !rules.extensions.split(" ").includes(entry.suffix)) return false;
     const site = entry.file.site;
     return !rules.sites || rules.sites.split(" ").some(domain => site === domain || site.endsWith("." + domain));
+  }
+
+  function takeSource(entry) {
+    if (!clicked || clicked.until < Date.now() || entry.file.name !== clicked.name || !entry.file.bytes) return;
+    const url = new URL(entry.url);
+    if (url.origin !== installerHost || !url.search) return;
+    const source = clicked;
+    clicked = undefined;
+    return source;
+  }
+
+  // Only for an admitted job after the desktop reports a denied, previously
+  // progressing range. Never retain the document id or either ticket on disk.
+  async function requestTicket(source, entry) {
+    if (!source || renewals.has(source.name)) return;
+    const policy = await chrome.runtime.sendNativeMessage(host, { action: "file-rules" });
+    if (!policy?.ok || !accepts(policy.fileRules, entry)) return;
+    let resolve, timer;
+    const result = new Promise(done => { resolve = done; });
+    renewals.set(source.name, { entry, resolve });
+    try {
+      const sent = await chrome.tabs.sendMessage(source.tab,
+        { action: "installer-refresh", key: source.key }, { documentId: source.documentId });
+      if (!sent) return;
+      timer = setTimeout(resolve, 60000);
+      return await result;
+    } catch {
+      return;
+    } finally {
+      clearTimeout(timer);
+      renewals.delete(source.name);
+    }
+  }
+
+  async function supplyTicket(item, entry) {
+    if (!renewals.size || !entry) return false;
+    const name = entry.file.name.replace(/ \(\d+\)(?=\.exe$)/, "");
+    const waiting = renewals.get(name);
+    if (!waiting) return false;
+    const fresh = new URL(entry.url), old = new URL(waiting.entry.url);
+    if (fresh.origin !== installerHost || fresh.pathname !== old.pathname ||
+        entry.file.site !== waiting.entry.file.site || entry.file.bytes !== waiting.entry.file.bytes) return false;
+    // The original Edge entry remains available for fallback. This new response
+    // is only the replacement URL, never a second desktop or browser transfer.
+    renewals.delete(name);
+    try {
+      await chrome.downloads.cancel(item.id);
+      waiting.resolve(fresh.search && fresh.search !== old.search ? fresh.href : undefined);
+    } catch { waiting.resolve(); }
+    return true;
   }
 
   async function current(job) {
@@ -103,10 +198,31 @@
     const port = chrome.runtime.connectNative(host);
     const status = { action: "file-status", transferId: job.transferId };
     try {
-      let message = entry ? { action: "file", transferId: job.transferId, url: entry.url, file: entry.file } : status;
+      const source = entry && takeSource(entry);
+      if (source && chrome.storage.session)
+        await chrome.storage.session.set({ [keyFor(job.id)]: { renewals: 0 } });
+      let refreshed = 0;
+      let message = entry ? { action: "file", transferId: job.transferId, url: entry.url, file: entry.file,
+        ...(source && { canRenew: true }) } : status;
       while (true) {
         const response = await exchange(port, message);
         if (!response?.ok) return "failed";
+        if (response.fileState === "renew") {
+          const reason = releaseReason(await current(job));
+          if (reason) {
+            await exchange(port, { action: "file-abort", transferId: job.transferId });
+            return reason;
+          }
+          const url = await requestTicket(source, entry);
+          message = { action: "file-renew", transferId: job.transferId };
+          if (url) {
+            entry.url = url;
+            Object.assign(message, { url, file: entry.file });
+            if (chrome.storage.session)
+              await chrome.storage.session.set({ [keyFor(job.id)]: { renewals: ++refreshed } });
+          }
+          continue;
+        }
         if (response.fileState !== "running") return response.fileState;
         await delay(1250);
         const item = await current(job);
@@ -135,6 +251,7 @@
       }
     }
     await chrome.storage.local.remove(keyFor(job.id));
+    if (chrome.storage.session) await chrome.storage.session.remove(keyFor(job.id));
     // Session-only feedback: no filenames, website names or download links.
     if (chrome.storage.session)
       await chrome.storage.session.set({ handoffResult: { state, at: Date.now() } });
@@ -153,7 +270,8 @@
   }
 
   async function start(item) {
-    if (!candidate(item) || bypassed(item)) return;
+    const initial = candidate(item);
+    if (!initial || bypassed(item) || await supplyTicket(item, initial)) return;
     const policy = await chrome.runtime.sendNativeMessage(host, { action: "file-rules" });
     if (!policy?.ok || !accepts(policy.fileRules, candidate(item))) return;
     const job = { id: item.id, startTime: item.startTime, transferId: crypto.randomUUID() };

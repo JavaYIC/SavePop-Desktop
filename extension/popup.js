@@ -251,9 +251,14 @@ async function setupFilePermission() {
     activity.textContent = "";
     if (!toggle.checked) return;
     const saved = await chrome.storage.local.get(null);
-    const count = Object.keys(saved).filter(key => key.startsWith("handoff:")).length;
+    const keys = Object.keys(saved).filter(key => key.startsWith("handoff:"));
+    const count = keys.length;
     if (count) {
-      activity.textContent = "SavePop 正在接管 " + count + " 个文件，进度和取消操作请看桌面端。";
+      const active = Object.values(await chrome.storage.session.get(keys));
+      const updates = active.reduce((sum, job) => sum + (job.renewals || 0), 0);
+      activity.textContent = "SavePop 正在接管 " + count + " 个文件。" + (active.length
+        ? "请保留原下载页，以便续传。" + (updates ? "已更新链接 " + updates + " 次。" : "")
+        : "进度和取消操作请看桌面端。");
       return;
     }
     const result = (await chrome.storage.session.get("handoffResult")).handoffResult;
