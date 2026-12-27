@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using SavePop.Protocol;
 
@@ -81,11 +82,38 @@ internal static class BrowserFileDownloader
         string? earlier)
     {
         long previous = Mp4ResumeCheckpoint.SavedBytes(work);
-        for (int attempt = 0; ; attempt++)
+        long? offlineSince = null;
+        long atOutage = 0;
+        int failures = 0, renewals = 0;
+        while (true)
         {
             try
             {
-                return await DirectMp4Downloader.TransferFileAsync(source, file, work, report, token, attempt > 0, earlier);
+                return await DirectMp4Downloader.TransferFileAsync(source, file, work, report, token,
+                    requireResume: renewals > 0, earlier: earlier, reconnecting: offlineSince.HasValue && atOutage > 0);
+            }
+            catch (DownloadException error) when (error.TransientNetwork && !error.RetryLater)
+            {
+                token.ThrowIfCancellationRequested();
+                // All writers have stopped and flushed. Use one probe per job during an
+                // outage, not eight retry loops. Never retry permissions, HTTP denials,
+                // rate limits, validation failures or a write error as a network failure.
+                long saved = Mp4ResumeCheckpoint.SavedBytes(work);
+                if (offlineSince is null || saved > atOutage)
+                {
+                    offlineSince = Stopwatch.GetTimestamp();
+                    failures = 0;
+                }
+                if (Stopwatch.GetElapsedTime(offlineSince.Value) >= TimeSpan.FromMinutes(5))
+                    throw new DownloadException(saved > 0 ? "网络仍未恢复，已保留可用断点。" : "网络仍未恢复，请稍后重试。");
+                atOutage = saved;
+                int seconds = failures++ switch { 0 => 2, 1 => 4, 2 => 8, 3 => 15, _ => 30 };
+                report(new(DownloadStatus.Preparing, saved > 0 && file.Bytes > 0
+                    ? Math.Min(99, 100d * saved / file.Bytes) : null,
+                    Detail: $"网络中断，{seconds} 秒后自动重连", TotalBytes: file.Bytes));
+                // A non-range response has no trustworthy position to append to.
+                if (saved == 0) File.Delete(Path.Combine(work, "payload.tmp"));
+                await Task.Delay(TimeSpan.FromSeconds(seconds), token);
             }
             catch (DirectMp4Downloader.FileLinkRejectedException error)
             {
@@ -96,7 +124,8 @@ internal static class BrowserFileDownloader
                 DownloadException Rejected() =>
                     new($"文件服务器拒绝了分段请求（HTTP {(int)error.Code}），请从原网页重新下载。");
                 if (renew is null || error.Code == System.Net.HttpStatusCode.Unauthorized ||
-                    attempt >= 32 || source.Query.Length == 0 || saved <= Math.Max(previous, error.Restored) ||
+                    renewals >= 32 || source.Query.Length == 0 || saved <= previous ||
+                    (offlineSince is null && saved <= error.Restored) ||
                     file.Bytes <= saved)
                     throw Rejected();
 
@@ -108,6 +137,8 @@ internal static class BrowserFileDownloader
                     throw Rejected();
                 previous = saved;
                 source = next;
+                renewals++;
+                offlineSince = null;
             }
         }
     }

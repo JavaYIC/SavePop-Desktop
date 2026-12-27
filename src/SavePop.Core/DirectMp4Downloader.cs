@@ -59,8 +59,10 @@ internal static class DirectMp4Downloader
     internal static void CleanupWorkForRetry(string work) => Mp4ResumeCheckpoint.CleanupWorkForRetry(work);
 
     internal static async Task<string> TransferFileAsync(Uri source, BrowserFile file, string work,
-        Action<DownloadProgress> report, CancellationToken token, bool requireResume = false, string? earlier = null) =>
-        await TryTransferAsync(new(source, MaximumRanges, File: file, RequireResume: requireResume, Earlier: earlier),
+        Action<DownloadProgress> report, CancellationToken token, bool requireResume = false, string? earlier = null,
+        bool reconnecting = false) =>
+        await TryTransferAsync(new(source, MaximumRanges, File: file, RequireResume: requireResume, Earlier: earlier,
+            Reconnecting: reconnecting),
             work, _ => { }, report, token)
             ?? throw new DownloadException("下载内容与浏览器中的文件不符。");
 
@@ -68,13 +70,14 @@ internal static class DirectMp4Downloader
         Action<string> updateTitle, Action<DownloadProgress> updateProgress, CancellationToken token)
     {
         bool keepCheckpoint = source.FileName is null;
+        bool resumeOnly = source.RequireResume || source.Reconnecting;
         ParallelSource? parallel = null;
         using (var probe = await SendAsync(source, source.Url, new RangeHeaderValue(0, 0), null, token))
         {
             if (probe.StatusCode == HttpStatusCode.OK)
             {
-                if (source.RequireResume)
-                    throw new DownloadException("新链接不支持分段续传。");
+                if (resumeOnly)
+                    throw new DownloadException("服务器不再支持分段续传，已保留原断点。");
                 if (keepCheckpoint)
                     Mp4ResumeCheckpoint.Discard(work);
                 return await SaveWholeAsync(probe, source, work, updateTitle, updateProgress, token);
@@ -84,7 +87,7 @@ internal static class DirectMp4Downloader
             {
                 if (!AcceptContent(probe, source))
                 {
-                    if (source.RequireResume)
+                    if (resumeOnly)
                         throw new DownloadException("新链接的文件大小或类型不符。");
                     if (keepCheckpoint)
                         Mp4ResumeCheckpoint.Discard(work);
@@ -94,11 +97,17 @@ internal static class DirectMp4Downloader
                 var size = probe.Content.Headers.ContentRange?.Length;
                 if (size is > 0 && (keepCheckpoint || size >= 2 * MinimumRangeSize) &&
                     MatchesRange(probe, 0, 0, size.Value) &&
-                    GetValidator(probe) is { } validator && await CheckProbeByteAsync(probe, token))
+                    GetValidator(probe) is { } validator && await CheckProbeByteAsync(probe, token, source.File is not null))
                 {
                     parallel = new ParallelSource(source, probe.RequestMessage?.RequestUri ?? source.Url,
                         size.Value, validator, StagingName(source, probe));
                 }
+            }
+            else if (source.Reconnecting && probe.Headers.RetryAfter is null &&
+                probe.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Gone)
+            {
+                // A temporary URL can expire while the network is offline.
+                throw new FileLinkRejectedException(probe.StatusCode);
             }
             else if (probe.StatusCode is not (HttpStatusCode.BadRequest or
                                                   HttpStatusCode.RequestedRangeNotSatisfiable))
@@ -109,6 +118,8 @@ internal static class DirectMp4Downloader
 
         if (source.RequireResume && parallel?.Validator.EntityTag is null)
             throw new DownloadException("无法核对新链接的文件版本。");
+        if (source.Reconnecting && parallel is null)
+            throw new DownloadException("无法核对文件版本，已保留原断点。");
         if (parallel is not null)
         {
             int count = (int)Math.Clamp(parallel.Length / MinimumRangeSize, 1, source.Ranges);
@@ -116,7 +127,7 @@ internal static class DirectMp4Downloader
                 parallel.Validator.EntityTag is not null)
                 Mp4ResumeCheckpoint.TryAdopt(work, earlier, GetFingerprint(parallel, count));
             var checkpoint = keepCheckpoint
-                ? Mp4ResumeCheckpoint.Open(work, GetFingerprint(parallel, count), parallel.Length, count, source.RequireResume)
+                ? Mp4ResumeCheckpoint.Open(work, GetFingerprint(parallel, count), parallel.Length, count, resumeOnly)
                 : null;
             string staging = checkpoint?.PartPath ?? Path.Combine(work, parallel.FileName + ".part");
             updateTitle(Path.GetFileNameWithoutExtension(parallel.FileName));
@@ -131,7 +142,7 @@ internal static class DirectMp4Downloader
                 return file;
             }
 
-            if (source.File is not null && (result == RangeResult.Interrupted || source.RequireResume))
+            if (source.File is not null && (result == RangeResult.Interrupted || resumeOnly))
                 throw new DownloadException(result == RangeResult.Interrupted ?
                     "下载连接中断，已保留可用断点。" : "续传时文件版本或内容发生变化。");
             if (!keepCheckpoint)
@@ -181,16 +192,18 @@ internal static class DirectMp4Downloader
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
-            throw new DownloadException("直链服务器响应超时。");
+            throw new DownloadException("直链服务器响应超时。", transientNetwork: true);
         }
-        catch (HttpRequestException)
+        catch (HttpRequestException error)
         {
             token.ThrowIfCancellationRequested();
-            throw new DownloadException("无法连接直链服务器。");
+            throw new DownloadException("无法连接直链服务器。", transientNetwork: error.HttpRequestError is
+                HttpRequestError.ConnectionError or HttpRequestError.NameResolutionError or
+                HttpRequestError.ResponseEnded or HttpRequestError.ProxyTunnelError or HttpRequestError.Unknown);
         }
     }
 
-    private static async Task<bool> CheckProbeByteAsync(HttpResponseMessage probe, CancellationToken token)
+    private static async Task<bool> CheckProbeByteAsync(HttpResponseMessage probe, CancellationToken token, bool file)
     {
         try
         {
@@ -200,7 +213,7 @@ internal static class DirectMp4Downloader
             return await ReadBodyAsync(body, bytes, timeout, token) == 1 &&
                    await ReadBodyAsync(body, bytes, timeout, token) == 0;
         }
-        catch (DownloadException)
+        catch (DownloadException error) when (!file || !error.TransientNetwork)
         {
             return false;
         }
@@ -261,7 +274,8 @@ internal static class DirectMp4Downloader
                     ExceptionDispatchInfo.Throw(fatal);
                 if (source.Media.File is not null && !rejected &&
                     errors?.OfType<DownloadException>().FirstOrDefault() is { } interrupted)
-                    throw new DownloadException(interrupted.Message + " 已保留可用断点。");
+                    throw new DownloadException(interrupted.Message + " 已保留可用断点。",
+                        transientNetwork: interrupted.TransientNetwork);
                 return rejected ? RangeResult.Rejected : RangeResult.Interrupted;
             }
 
@@ -329,7 +343,7 @@ internal static class DirectMp4Downloader
                 int limit = (int)Math.Min(BufferSize, end - position + 1);
                 int read = await ReadBodyAsync(body, buffer.AsMemory(0, limit), timeout, token);
                 if (read == 0)
-                    throw new DownloadException("文件分段提前结束。");
+                    throw new DownloadException("文件分段提前结束。", transientNetwork: true);
                 await RandomAccess.WriteAsync(output, buffer.AsMemory(0, read), position, token);
                 position += read;
                 if (hash is not null)
@@ -459,7 +473,7 @@ internal static class DirectMp4Downloader
         }
         catch (Exception error) when (error is IOException or HttpRequestException)
         {
-            throw new DownloadException("无法读取直链服务器返回的文件。");
+            throw new DownloadException("无法读取直链服务器返回的文件。", transientNetwork: true);
         }
     }
 
@@ -473,12 +487,12 @@ internal static class DirectMp4Downloader
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
-            throw new DownloadException("直链服务器长时间没有发送数据。");
+            throw new DownloadException("直链服务器长时间没有发送数据。", transientNetwork: true);
         }
         catch (Exception error) when (error is IOException or HttpRequestException)
         {
             token.ThrowIfCancellationRequested();
-            throw new DownloadException("接收文件时，服务器连接中断。");
+            throw new DownloadException("接收文件时，服务器连接中断。", transientNetwork: true);
         }
         finally
         {
@@ -590,7 +604,8 @@ internal static class DirectMp4Downloader
             : new($"直链服务器没有返回完整文件（HTTP {(int)response.StatusCode}）。");
 
     private sealed record MediaSource(Uri Url, int Ranges, string? FileName = null, Uri? Referer = null,
-        string? UserAgent = null, BrowserFile? File = null, bool RequireResume = false, string? Earlier = null);
+        string? UserAgent = null, BrowserFile? File = null, bool RequireResume = false, string? Earlier = null,
+        bool Reconnecting = false);
 
     private sealed record ParallelSource(MediaSource Media, Uri Url, long Length,
         RangeConditionHeaderValue Validator, string FileName);

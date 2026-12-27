@@ -6,11 +6,13 @@ using System.Text.Json;
 
 namespace SavePop.Core;
 
-internal sealed class DownloadException(string message, bool retryLater = false, bool requiresYouTubeSignIn = false)
+internal sealed class DownloadException(string message, bool retryLater = false, bool requiresYouTubeSignIn = false,
+    bool transientNetwork = false)
     : Exception(message)
 {
     public bool RequiresYouTubeSignIn { get; } = requiresYouTubeSignIn;
     public bool RetryLater { get; } = retryLater;
+    public bool TransientNetwork { get; } = transientNetwork;
 }
 
 internal sealed class VideoDownloader(string toolsDirectory, PostNetwork? postNetwork = null)

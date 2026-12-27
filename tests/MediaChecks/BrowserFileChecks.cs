@@ -59,6 +59,8 @@ internal static class BrowserFileChecks
         int rangeCount = 0;
         const int prefix = 64 * 1024;
         var piece = bytes[..(3 * prefix)];
+        await Task.WhenAll(new[] { "resume", "expired", "changed", "cancel", "limited" }.Select(mode =>
+            CheckOutage(output, piece, mode, check)));
         const int block = 4 * 1024 * 1024;
         const int span = 2 * block + 4096;
         byte[] large = new byte[span * 8];
@@ -237,6 +239,87 @@ internal static class BrowserFileChecks
                     await stream.WriteAsync(body.AsMemory(from, sent), stop.Token);
                 }
                 catch (IOException) when (path is "/redirect" or "/whole" or "/renew") { }
+            }
+        }
+    }
+
+    private static async Task CheckOutage(string output, byte[] bytes, string mode, Action<bool, string> check)
+    {
+        const int prefix = 65536;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+        using var job = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var url = new Uri("http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port + "/file?original");
+        var file = new BrowserFile(mode + ".zip", bytes.Length, "example.org");
+        var id = Guid.NewGuid();
+        var preferences = new DownloadPreferences(output);
+        int probes = 0, ranges = 0, renewals = 0, waits = 0;
+        bool correct = true;
+        var serving = Serve();
+        string? path = null;
+        try
+        {
+            path = await BrowserFileDownloader.DownloadAsync(url, id, preferences, file, progress =>
+            {
+                if (progress.Detail?.Contains("自动重连") != true) return;
+                waits++;
+                correct &= progress.Percent is > 33.3 and < 33.4;
+                if (mode == "cancel") job.Cancel();
+            }, job.Token, (old, _) =>
+            {
+                renewals++;
+                return Task.FromResult<Uri?>(new Uri(old, "?fresh"));
+            });
+        }
+        catch (OperationCanceledException) when (mode == "cancel" && !stop.IsCancellationRequested) { }
+        catch (DownloadException ex) when (mode == "changed" || mode == "limited" && ex.RetryLater) { }
+        finally
+        {
+            await stop.CancelAsync();
+            try { await serving; } catch (OperationCanceledException) { }
+        }
+        if (mode is "resume" or "expired")
+            check(correct && waits == 1 && renewals == (mode == "expired" ? 1 : 0) && path is not null &&
+                File.ReadAllBytes(path).SequenceEqual(bytes) && probes == 2 + renewals && ranges == 4,
+                "network outage resumes only missing bytes on the original job: " + mode);
+        else
+            check(correct && path is null && waits == (mode == "limited" ? 0 : 1) && renewals == 0 &&
+                !File.Exists(Path.Combine(output, file.Name)) &&
+                Mp4ResumeCheckpoint.SavedBytes(SavePopStorage.ExistingDirectWork(preferences, id)!) == prefix,
+                "no publishing, unsafe resume, or lost checkpoint on " + mode);
+
+        async Task Serve()
+        {
+            while (true)
+            {
+                using var client = await listener.AcceptTcpClientAsync(stop.Token);
+                using var stream = client.GetStream();
+                using var reader = new StreamReader(stream, Encoding.ASCII);
+                var request = await reader.ReadLineAsync(stop.Token);
+                string? range = null;
+                while (await reader.ReadLineAsync(stop.Token) is { Length: > 0 } line)
+                    if (line.StartsWith("Range: bytes=")) range = line[13..];
+                if (range is null) throw new InvalidOperationException("unexpected full transfer");
+                bool probe = range == "0-0";
+                if (probe) probes++; else ranges++;
+                int from = int.Parse(range.Split('-')[0]);
+                int to = int.Parse(range.Split('-')[1]);
+                correct &= probe || from == (ranges == 1 ? 0 : prefix);
+                if (mode == "limited" && ranges == 2 || mode == "expired" && probe && probes == 2)
+                {
+                    string status = mode == "limited" ? "429 Too Many Requests" : "403 Forbidden";
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), stop.Token);
+                    continue;
+                }
+                if (mode == "expired" && probes >= 3) correct &= request!.Contains("?fresh");
+                string etag = mode == "changed" && probes > 1 ? "changed" : "original";
+                int length = to - from + 1;
+                var headers = $"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{to}/{bytes.Length}\r\n" +
+                    $"Content-Length: {length}\r\nETag: \"{etag}\"\r\nConnection: close\r\n\r\n";
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(headers), stop.Token);
+                int count = probe || ranges >= 4 ? length : ranges == 1 ? prefix : 0;
+                if (count > 0) await stream.WriteAsync(bytes.AsMemory(from, count), stop.Token);
             }
         }
     }
