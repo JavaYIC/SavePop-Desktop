@@ -61,7 +61,8 @@
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   const renewals = new Map();
   let clicked;
-  let skip;
+  // Edge can announce the downloads in a different order than the clicks.
+  const skips = [];
   chrome.runtime.onMessage.addListener((message, sender) => {
     if (sender.id !== chrome.runtime.id || !sender.tab) return false;
     if (message?.action === "installer-source" && sender.frameId === 0 && sender.documentId &&
@@ -79,18 +80,24 @@
     }
     if (message?.action !== "file-bypass") return false;
     const origin = SavePopMedia.webUrl(sender.url)?.origin;
-    if (origin) skip = { origin, path: SavePopMedia.webUrl(message.path)?.href, until: Date.now() + 6000 };
+    if (origin) {
+      if (skips.length >= 32) skips.shift();
+      skips.push({ origin, path: SavePopMedia.webUrl(message.path)?.href, until: Date.now() + 6000 });
+    }
     return false;
   });
 
   function bypassed(item) {
-    if (!skip || skip.until < Date.now()) return false;
-    const pathMatch = [item.url, item.finalUrl].some(value => {
+    while (skips.length && skips[0].until < Date.now()) skips.shift();
+    if (!skips.length) return false;
+    const paths = [item.url, item.finalUrl].map(value => {
       const url = SavePopMedia.webUrl(value);
-      return url && url.origin + url.pathname === skip.path;
+      return url && url.origin + url.pathname;
     });
-    if (!pathMatch && (skip.path || SavePopMedia.webUrl(item.referrer)?.origin !== skip.origin)) return false;
-    skip = undefined;
+    let index = skips.findIndex(skip => skip.path && paths.includes(skip.path));
+    if (index < 0) index = skips.findIndex(skip => !skip.path && SavePopMedia.webUrl(item.referrer)?.origin === skip.origin);
+    if (index < 0) return false;
+    skips.splice(index, 1);
     return true;
   }
 
@@ -218,7 +225,15 @@
         ...(source && { canRenew: true }) } : status;
       while (true) {
         const response = await exchange(port, message);
-        if (!response?.ok) return "failed";
+        if (message.action === "file" && response?.fileState === "declined") return "failed";
+        // A timeout or bad reply says nothing about ownership. Only a desktop
+        // verdict (including a positive "missing") may hand a paused file back.
+        if (!response?.ok || !["running", "renew", "failed", "missing", "completed", "canceled", "duplicate"]
+          .includes(response.fileState)) throw new Error("Unconfirmed desktop state");
+        if (job.checking) {
+          delete job.checking;
+          await chrome.storage.local.set({ [keyFor(job.id)]: job });
+        }
         if (response.fileState === "renew") {
           const reason = releaseReason(await current(job));
           if (reason) {
@@ -257,7 +272,7 @@
     const held = item?.state === "in_progress" && item.paused;
     const restorable = item?.state === "interrupted" && item.canResume && item.error?.startsWith("NETWORK_");
     if (item?.danger === "safe" && state !== "blocked" && state !== "browser") {
-      if (state === "completed" || state === "canceled") {
+      if (state === "completed" || state === "canceled" || state === "duplicate") {
         if (held) await chrome.downloads.cancel(job.id);
       } else if (held || restorable) {
         await chrome.downloads.resume(job.id);
@@ -272,20 +287,32 @@
   }
 
   async function monitor(job, entry) {
-    let state;
-    try {
-      state = await watch(job, entry);
-    } catch {
-      // A lost acknowledgement can follow successful admission. Query the same
-      // transfer once, never submit the URL twice.
-      try { state = await watch(job); } catch { state = "failed"; }
+    for (let attempt = 0; attempt < 4; attempt++) {
+      let state;
+      try {
+        // Never submit twice, even if the initial acknowledgement was lost.
+        state = await watch(job, attempt === 0 ? entry : undefined);
+      } catch {
+        if (!job.checking) {
+          job.checking = true;
+          await chrome.storage.local.set({ [keyFor(job.id)]: job });
+        }
+        if (attempt === 1 || attempt === 2) await delay(1250 * attempt);
+        continue;
+      }
+      return settle(job, state);
     }
-    await settle(job, state);
+    // Keep the original marker. The next alarm or Edge startup reconciles
+    // this transfer even when the desktop bridge is down for several minutes.
   }
 
   async function start(item) {
     const initial = candidate(item);
     if (!initial || bypassed(item) || await supplyTicket(item, initial)) return;
+    const key = keyFor(item.id);
+    const previous = (await chrome.storage.local.get(key))[key];
+    if (previous?.startTime === item.startTime && typeof previous.transferId === "string")
+      return monitor(previous);
     const policy = await chrome.runtime.sendNativeMessage(host, { action: "file-rules" });
     if (!policy?.ok || !accepts(policy.fileRules, candidate(item))) return;
     const job = { id: item.id, startTime: item.startTime, transferId: crypto.randomUUID() };

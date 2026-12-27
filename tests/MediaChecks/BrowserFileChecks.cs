@@ -39,6 +39,18 @@ internal static class BrowserFileChecks
         var bytes = archive.ToArray();
         file = file with { Bytes = bytes.Length };
         var preferences = new DownloadPreferences(output);
+        var installer = new BrowserFile("MarvelousDesigner_Personal_2026_2_171_Installer.exe", 2084323792,
+            "installer.marvelousdesigner.com");
+        var numbered = installer with { Name = installer.Name.Replace(".exe", " (1).exe") };
+        var firstUrl = new Uri("https://installer.marvelousdesigner.com/windows/setup?first");
+        var nextUrl = new Uri("https://installer.marvelousdesigner.com/windows/setup?second");
+        check(BrowserFileDownloader.SameTransfer(firstUrl, installer, nextUrl, numbered) &&
+            !BrowserFileDownloader.SameTransfer(firstUrl, installer, nextUrl, numbered with { Bytes = 2 }) &&
+            !BrowserFileDownloader.SameTransfer(firstUrl, installer, nextUrl, numbered with { Site = "other.example" }) &&
+            !BrowserFileDownloader.SameTransfer(firstUrl, installer, new Uri(firstUrl, "/other?second"), numbered) &&
+            !BrowserFileDownloader.SameTransfer(new Uri("https://example.org/download?one"), file,
+                new Uri("https://example.org/download?two"), file),
+            "only matching versioned installer tickets collapse across queries and Edge suffixes");
         // Include the eight-second manual renewal hint in addition to the network checks.
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(28));
         using var server = new TcpListener(IPAddress.Loopback, 0);
@@ -252,7 +264,8 @@ internal static class BrowserFileChecks
         await using (var server = new PipeServer(queue, pipeName))
         {
             File.WriteAllText(settings, """{"fileCapture":{"enabled":true,"extensions":"pdf","sites":""}}""");
-            check(!(await Send(request)).Ok && queue.Snapshot().Count == 0, "desktop enforces suffix selection even for a stale extension");
+            check((await Send(request)) is { Ok: false, FileState: "declined" } && queue.Snapshot().Count == 0,
+                "desktop explicitly declines a stale extension's unselected file before admission");
             File.WriteAllText(settings, """{"fileCapture":{"enabled":true,"extensions":"zip","sites":"example.com"}}""");
             check(!(await Send(request with { File = file with { Site = "wrong.com" } })).Ok &&
                 !(await Send(request with { File = file with { Name = "../bad.zip" } })).Ok &&
@@ -295,6 +308,11 @@ internal static class BrowserFileChecks
                     !(await Send(next with { Url = origin + "/different?fresh" })).Ok,
                     "waiting bridge refuses reused, substituted, and cross-resource download tickets");
                 var waiting = queue.Snapshot().Single(x => x.Id == freshId);
+                var extra = Guid.NewGuid();
+                check((await Send(first with { TransferId = extra })) is { Ok: true, FileState: "duplicate" } &&
+                    (await Send(status with { TransferId = extra })).FileState == "canceled" &&
+                    (await Send(tick)).FileState == "renew" && queue.Snapshot().All(row => row.Id != extra),
+                    "overlapping Edge clicks acknowledge only one writer, including a lost duplicate reply");
                 check(waiting.Status == DownloadStatus.Preparing && waiting.Percent is > 33.3 and < 33.4 &&
                     waiting.Detail == "正在通过 Edge 更新下载链接", "renewal starts with progress and no manual prompt");
                 if (cancel) await Send(tick with { Action = "file-abort" });

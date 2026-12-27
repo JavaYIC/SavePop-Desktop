@@ -254,6 +254,10 @@ async function setupFilePermission() {
     const keys = Object.keys(saved).filter(key => key.startsWith("handoff:"));
     const count = keys.length;
     if (count) {
+      if (keys.some(key => saved[key]?.checking)) {
+        activity.textContent = "正在重新连接 SavePop。请打开桌面端确认进度，无需重复下载。";
+        return;
+      }
       const active = Object.values(await chrome.storage.session.get(keys));
       const updates = active.reduce((sum, job) => sum + (job.renewals || 0), 0);
       if (active.some(job => job.waiting)) {
@@ -269,6 +273,7 @@ async function setupFilePermission() {
     if (!result || Date.now() - result.at > 10 * 60 * 1000) return;
     activity.textContent = ({
       completed: "上次下载已保存到 SavePop，Edge 副本已停止。",
+      duplicate: "同一文件已在 SavePop 下载，已停止重复请求。",
       canceled: "上次下载已在 SavePop 中取消。",
       browser: "上次下载已交回 Edge。",
       blocked: "接管已停止，请查看 Edge 的安全提示。",

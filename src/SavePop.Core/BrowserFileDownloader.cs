@@ -52,6 +52,30 @@ internal static class BrowserFileDownloader
         expired.GetLeftPart(UriPartial.Path) == fresh.GetLeftPart(UriPartial.Path) &&
         BridgeFrames.ReadSource(fresh.AbsoluteUri) is not null;
 
+    // Only this vendor's versioned installer is known to rotate its query.
+    // On ordinary download endpoints the query can identify a different file.
+    internal static bool SameTransfer(Uri first, BrowserFile saved, Uri next, BrowserFile incoming)
+    {
+        if (saved.Bytes != incoming.Bytes || saved.Site != incoming.Site) return false;
+        if (first.AbsoluteUri == next.AbsoluteUri && saved.Name == incoming.Name) return true;
+        if (saved.Bytes == 0) return false;
+        static string OriginalName(string name)
+        {
+            string stem = Path.GetFileNameWithoutExtension(name);
+            int suffix = stem.LastIndexOf(" (", StringComparison.Ordinal);
+            return suffix > 0 && stem.EndsWith(')') && stem.Length > suffix + 3 &&
+                stem[(suffix + 2)..^1].All(char.IsAsciiDigit)
+                ? stem[..suffix] + Path.GetExtension(name) : name;
+        }
+        string original = OriginalName(saved.Name);
+        if (original != OriginalName(incoming.Name)) return false;
+        return first.AbsoluteUri == next.AbsoluteUri ||
+            (first is { Scheme: "https", IsDefaultPort: true, IdnHost: "installer.marvelousdesigner.com" } &&
+             original.StartsWith("MarvelousDesigner_Personal_", StringComparison.Ordinal) &&
+             original.EndsWith("_Installer.exe", StringComparison.Ordinal) &&
+             SameResource(first, next));
+    }
+
     private static async Task<string> TransferAsync(Uri source, BrowserFile file, string work,
         Action<DownloadProgress> report, CancellationToken token, Func<Uri, CancellationToken, Task<Uri?>>? renew,
         string? earlier)

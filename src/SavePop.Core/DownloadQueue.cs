@@ -284,9 +284,21 @@ public sealed class DownloadQueue : IAsyncDisposable
         {
             if (id == Guid.Empty || ReadSource(url) is not { } source ||
                 !FileCaptureRules.Read(Path.GetDirectoryName(historyPath)!).Accepts(file))
-                return new(false, "此文件不在接管范围内。");
+                return new(false, "此文件不在接管范围内。") { FileState = "declined" };
             if (history.ContainsKey(id) || removedFiles.Contains(id))
                 return new(false, "此接管请求已处理。");
+
+            foreach (var current in active.Values)
+            {
+                if (current.UserCanceled || current.File is not { } original ||
+                    !BrowserFileDownloader.SameTransfer(current.Source, original, source, file)) continue;
+                // A real click can arrive just as the worker is recovering.
+                // Deliver it to the waiting job, never create a second writer.
+                if (current.Renewal is { } renewal && BrowserFileDownloader.SameResource(renewal.Expired, source))
+                    renewal.Result.TrySetResult(source);
+                RememberStoppedFile(id);
+                return new(true) { FileState = "duplicate" };
+            }
 
             // Expiring parameters and opaque download endpoints belong only to this process.
             string? retry = FileRetryUrl(source, file);
@@ -297,7 +309,7 @@ public sealed class DownloadQueue : IAsyncDisposable
                 RetryUrl: retry, Preferences: selected)
             { File = file };
             var reply = QueueJob(source, row, selected, canRenew: canRenew);
-            return reply.Ok ? reply with { FileState = "running" } : reply;
+            return reply with { FileState = reply.Ok ? "running" : "declined" };
         }, token);
 
     private static string? FileRetryUrl(Uri source, Protocol.BrowserFile file) =>
@@ -641,13 +653,15 @@ public sealed class DownloadQueue : IAsyncDisposable
         }
         orderedIds = null;
         retrySources.Remove(id);
-        if (row.File is not null)
-        {
-            // A user deletion must not cause Edge to restart the same download.
-            removedFiles.Enqueue(id);
-            if (removedFiles.Count > 128) removedFiles.Dequeue();
-        }
+        if (row.File is not null) RememberStoppedFile(id);
         return new(true);
+    }
+
+    // A lost acknowledgement after a duplicate or deletion must not restart Edge.
+    private void RememberStoppedFile(Guid id)
+    {
+        removedFiles.Enqueue(id);
+        if (removedFiles.Count > 128) removedFiles.Dequeue();
     }
 
     private BridgeReply? CheckReady()

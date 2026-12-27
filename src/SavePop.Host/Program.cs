@@ -73,8 +73,8 @@ internal static class Program
         }
         if (request is { TransferId: not null } or { File: not null } or { CanRenew: true })
         {
-            if (!FileCaptureRules.ValidRequest(request)) return new Reply(false, "文件接管请求无效。");
-            return await ForwardAsync(data, start: request.Action == "file");
+            if (!FileCaptureRules.ValidRequest(request)) return new Reply(false, "文件接管请求无效。", FileState: "declined");
+            return await ForwardAsync(data, start: request.Action == "file", fileAdmission: request.Action == "file");
         }
         if (request?.Action == "ping")
         {
@@ -110,10 +110,22 @@ internal static class Program
         return await ForwardAsync(data, start: true);
     }
 
-    private static async Task<Reply> ForwardAsync(byte[] data, bool start)
+    private static async Task<Reply> ForwardAsync(byte[] data, bool start, bool fileAdmission = false)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(start ? 12 : 3));
-        await using NamedPipeClientStream pipe = await ConnectAsync(timeout.Token, start);
+        NamedPipeClientStream connection;
+        try
+        {
+            connection = await ConnectAsync(timeout.Token, start);
+        }
+        catch (Exception ex) when (fileAdmission && ex is IOException or UnauthorizedAccessException or
+            Win32Exception or TimeoutException or OperationCanceledException)
+        {
+            // Nothing was sent. After the first write only a status query can
+            // resolve a lost acknowledgement without risking a duplicate.
+            return new Reply(false, "无法连接 SavePop，文件交还 Edge。", FileState: "declined");
+        }
+        await using var pipe = connection;
         // Both ends deserialize the same contract. Encoding again can expand query
         // separators into JSON escapes and push a valid request past the frame limit.
         await BridgeFrames.WriteAsync(pipe, data, timeout.Token);

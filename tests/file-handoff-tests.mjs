@@ -20,7 +20,7 @@ function signal() {
 }
 
 async function browser({ change = {}, rules = defaults, finish = "completed", initial = {}, pauseError = false,
-  during, permission = true, lost = false } = {}) {
+  during, permission = true, lost = false, reply } = {}) {
   const item = { ...sample, ...change };
   const sent = [], actions = [], records = [];
   const store = { ...initial };
@@ -51,6 +51,8 @@ async function browser({ change = {}, rules = defaults, finish = "completed", in
           postMessage(request) {
             sent.push(request);
             queueMicrotask(() => {
+              const custom = reply?.(request);
+              if (custom) return onMessage.send(custom);
               if (request.action === "file") {
                 during?.(item);
                 if (lost) return onDisconnect.send();
@@ -63,7 +65,7 @@ async function browser({ change = {}, rules = defaults, finish = "completed", in
     }
   };
   const env = { chrome, requests: 0, URL, crypto, host: "test", updateAlarm: "update",
-    setTimeout(fn, delay) { if (delay === 1250) queueMicrotask(fn); }, clearTimeout() {} };
+    setTimeout(fn, delay) { if (delay === 1250 || delay === 2500) queueMicrotask(fn); }, clearTimeout() {} };
   vm.runInNewContext(targets, env);
   vm.runInNewContext(script, env);
   await setImmediate();
@@ -129,6 +131,54 @@ test("Shift opts out once for the clicked link; page messages cannot queue a fil
   assert.deepEqual(view.sent, []);
   await view.start();
   assert.deepEqual(view.actions, ["pause", "cancel"]);
+});
+
+test("two Shift clicks opt out independently even with out-of-order creation", async () => {
+  const view = await browser();
+  const sender = { id: "extension", tab: { id: 4 }, url: sample.referrer };
+  for (const path of [sample.url, sample.url + "-two"])
+    view.env.chrome.runtime.onMessage.send({ action: "file-bypass", path }, sender);
+  await view.start();
+  view.item.url += "-two";
+  await view.start();
+  assert.deepEqual(view.sent, []);
+  await view.start();
+  assert.deepEqual(view.actions, ["pause", "cancel"]);
+});
+
+test("an uncertain status is not a failure, and duplicate admissions never resume Edge", async () => {
+  for (const state of ["declined", "duplicate"]) {
+    const view = await browser({ reply: () => ({ ok: state !== "declined", fileState: state }) });
+    await view.start();
+    assert.deepEqual(view.actions, ["pause", state === "declined" ? "resume" : "cancel"]);
+    assert.deepEqual(view.store, {});
+  }
+  let checks = 0;
+  const view = await browser({ reply: m => m.action === "file-status" && ++checks === 1 && { ok: false } });
+  await view.start();
+  assert.deepEqual(view.sent.map(m => m.action), ["file-rules", "file", "file-status", "file-status"]);
+  assert.deepEqual(view.actions, ["pause", "cancel"]);
+  assert.equal(new Set(view.sent.slice(1).map(m => m.transferId)).size, 1);
+});
+
+test("a prolonged host outage keeps the marker until an alarm or a worker restart confirms completion", async () => {
+  for (const restart of [true, false]) {
+    let offline = true;
+    const view = await browser({ reply: m => m.action === "file-status" && offline && { ok: false } });
+    await view.start();
+    assert.deepEqual(view.actions, ["pause"]);
+    const record = JSON.parse(JSON.stringify(view.store));
+    assert.equal(record["handoff:20"].checking, true);
+    assert.doesNotMatch(JSON.stringify(record), /https|ephemeral|Edge|EXE/);
+    offline = false;
+    const restored = restart ? await browser({ initial: record, change: { paused: true } }) : view;
+    if (!restart) restored.env.chrome.alarms.onAlarm.send({ name: "update" });
+    await setImmediate();
+    assert.equal(restored.sent.at(-1).transferId, view.sent[1].transferId);
+    assert.equal(restored.sent.at(-1).action, "file-status");
+    assert.deepEqual(restored.actions, restart ? ["cancel"] : ["pause", "cancel"]);
+    assert.deepEqual(restored.store, {});
+  }
 });
 
 test("desktop failure, deliberate cancellation and manual Edge resume are distinguished", async () => {
