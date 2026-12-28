@@ -113,6 +113,8 @@ const browser = spawn(executable, [
   "--headless=new",
   "--disable-gpu",
   "--no-first-run",
+  "--no-default-browser-check",
+  "--window-size=1380,960",
   "--disable-background-networking",
   "--remote-debugging-port=0",
   `--user-data-dir=${profile}`,
@@ -215,7 +217,8 @@ async function toggleSite(targets, hide) {
     for (const type of ["mousePressed", "mouseReleased"])
       await panel.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
     await waitFor(async () => (await read())?.checked === hide, "saved site switch");
-    await panel.send("Runtime.evaluate", { expression: "setTimeout(() => window.close(), 0)" });
+    // Give the inspector time to receive the result before the popup drops the socket.
+    await panel.send("Runtime.evaluate", { expression: "setTimeout(() => window.close(), 100)" });
   } finally {
     panel.close();
   }

@@ -2,6 +2,7 @@
 
 (() => {
   const installerHost = "https://installer.marvelousdesigner.com";
+  const downloadPage = "https://www.marvelousdesigner.com/products/download";
   function installerPage(value) {
     const page = SavePopMedia.webUrl(value);
     return page?.origin === "https://www.marvelousdesigner.com" && /^\/products\/download\/?$/.test(page.pathname);
@@ -28,6 +29,15 @@
     // Retain the actual clicked button, never choose another edition or an arbitrary selector.
     if (typeof window !== "undefined" && window === window.top && installerPage(location.href)) {
       let original;
+      function individualButton(label) {
+        if (!installerName(label) || !document.querySelectorAll) return;
+        const matches = [...document.querySelectorAll("button[aria-label]")].filter(button => {
+          if (button.getAttribute("aria-label") !== label || !button.checkVisibility() || button.disabled) return false;
+          const section = button.closest("section")?.parentElement?.closest("section");
+          return section?.querySelector("h2")?.textContent?.trim() === "Individual License Installer";
+        });
+        return matches.length === 1 ? matches[0] : undefined;
+      }
       document.addEventListener("click", event => {
         if (!event.isTrusted || event.shiftKey || !chrome.runtime?.id) return;
         const button = event.composedPath().find(node => node?.localName === "button");
@@ -37,12 +47,21 @@
         // original job. Keep the binding when the exact button is clicked again.
         if (original?.button !== button || original.label !== label)
           original = { button, label, key: crypto.randomUUID() };
-        chrome.runtime.sendMessage({ action: "installer-source", label, key: original.key }).catch(() => {});
+        chrome.runtime.sendMessage({ action: "installer-source", label, key: original.key,
+          individual: individualButton(label) === button }).catch(() => {});
       }, true);
       chrome.runtime.onMessage.addListener((message, sender, reply) => {
-        if (sender.id !== chrome.runtime.id || message?.action !== "installer-refresh") return false;
+        if (sender.id !== chrome.runtime.id || !installerPage(location.href)) return false;
+        if (message?.action === "installer-rebind") {
+          const button = individualButton(message.label);
+          if (button) original = { button, label: message.label, key: crypto.randomUUID(), rebound: true };
+          reply(button ? original.key : null);
+          return false;
+        }
+        if (message?.action !== "installer-refresh") return false;
         if (!original || message.key !== original.key || !installerPage(location.href) ||
             !original.button.isConnected || original.button.disabled ||
+            (original.rebound && individualButton(original.label) !== original.button) ||
             original.button.getAttribute("aria-label") !== original.label) {
           reply(false);
           return false;
@@ -51,6 +70,8 @@
         reply(true);
         return false;
       });
+      if (document.querySelectorAll)
+        chrome.runtime.sendMessage({ action: "installer-page" }).catch(() => {});
     }
     return;
   }
@@ -61,10 +82,16 @@
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   const renewals = new Map();
   let clicked;
+  let installerTab;
   // Edge can announce the downloads in a different order than the clicks.
   const skips = [];
   chrome.runtime.onMessage.addListener((message, sender) => {
     if (sender.id !== chrome.runtime.id || !sender.tab) return false;
+    if (message?.action === "installer-page" && sender.frameId === 0 && sender.documentId &&
+        !sender.tab.incognito && installerPage(sender.url)) {
+      installerTab = { tab: sender.tab.id, documentId: sender.documentId };
+      return false;
+    }
     if (message?.action === "installer-source" && sender.frameId === 0 && sender.documentId &&
         installerPage(sender.url) && installerName(message.label) && typeof message.key === "string") {
       const name = installerName(message.label);
@@ -74,7 +101,8 @@
         // in the original document can bind this job to its replacement.
         current.key = message.key;
       } else {
-        clicked = { tab: sender.tab.id, documentId: sender.documentId, key: message.key, name, until: Date.now() + 30000 };
+        clicked = { tab: sender.tab.id, documentId: sender.documentId, key: message.key, name, until: Date.now() + 30000,
+          build: message.individual === true ? message.label.split(" ")[1] : undefined };
       }
       return false;
     }
@@ -123,12 +151,47 @@
   }
 
   function takeSource(entry) {
-    if (!clicked || clicked.until < Date.now() || entry.file.name !== clicked.name || !entry.file.bytes) return;
+    if (!clicked || clicked.until < Date.now() ||
+        entry.file.name.replace(/ \(\d+\)(?=\.exe$)/, "") !== clicked.name || !entry.file.bytes) return;
     const url = new URL(entry.url);
     if (url.origin !== installerHost || !url.search) return;
     const source = clicked;
     clicked = undefined;
     return source;
+  }
+
+  // Chrome storage.session survives a worker restart, but not an Edge restart.
+  // Only the build number from a trusted individual Windows click can be
+  // persisted. No download URL, filename, local path or document ID goes to disk.
+  function activity(job, source, renewals, waiting = false) {
+    if (!chrome.storage.session || !source) return;
+    const { tab, documentId, key } = source;
+    return chrome.storage.session.set({ [keyFor(job.id)]: { binding: { tab, documentId, key }, renewals, waiting } });
+  }
+
+  async function restoreInstaller(job, entry, binding) {
+    if (!entry || new URL(entry.url).origin !== installerHost || !entry.file.bytes) return;
+    const name = entry.file.name.replace(/ \(\d+\)(?=\.exe$)/, "");
+    if (binding) return { ...binding, name };
+    // After a full restart ask the official download page to bind exactly
+    // one visible button for the same edition and build. Never pick by index.
+    const label = "Download " + job.build + " for Windows";
+    if (!job.build || installerName(label) !== name) return;
+    const policy = await chrome.runtime.sendNativeMessage(host, { action: "file-rules" });
+    if (!policy?.ok || !accepts(policy.fileRules, entry)) return;
+    let page = installerTab;
+    if (!page) {
+      const tab = await chrome.tabs.create({ url: downloadPage, active: false });
+      for (let n = 0; n < 20 && installerTab?.tab !== tab.id; n++) await delay(500);
+      if (installerTab?.tab !== tab.id) return;
+      page = installerTab;
+    }
+    for (let n = 0; n < 8; n++) {
+      const key = await chrome.tabs.sendMessage(page.tab, { action: "installer-rebind", label },
+        { documentId: page.documentId }).catch(() => null);
+      if (typeof key === "string" && key) return { ...page, name, key };
+      await delay(500);
+    }
   }
 
   // Only for an admitted job after the desktop reports a denied, previously
@@ -213,16 +276,12 @@
     });
   }
 
-  async function watch(job, entry) {
+  async function watch(job, context, submit) {
     const port = chrome.runtime.connectNative(host);
     const status = { action: "file-status", transferId: job.transferId };
     try {
-      const source = entry && takeSource(entry);
-      if (source && chrome.storage.session)
-        await chrome.storage.session.set({ [keyFor(job.id)]: { renewals: 0 } });
-      let refreshed = 0;
-      let message = entry ? { action: "file", transferId: job.transferId, url: entry.url, file: entry.file,
-        ...(source && { canRenew: true }) } : status;
+      let message = submit ? { action: "file", transferId: job.transferId, url: context.entry.url,
+        file: context.entry.file, ...(context.source && { canRenew: true }) } : status;
       while (true) {
         const response = await exchange(port, message);
         if (message.action === "file" && response?.fileState === "declined") return "failed";
@@ -235,20 +294,27 @@
           await chrome.storage.local.set({ [keyFor(job.id)]: job });
         }
         if (response.fileState === "renew") {
-          const reason = releaseReason(await current(job));
+          const item = await current(job);
+          const reason = releaseReason(item);
           if (reason) {
             await exchange(port, { action: "file-abort", transferId: job.transferId });
             return reason;
           }
-          if (source && chrome.storage.session)
-            await chrome.storage.session.set({ [keyFor(job.id)]: { renewals: refreshed, waiting: true } });
+          if (!context.source && item) {
+            const key = keyFor(job.id);
+            const session = (await chrome.storage.session?.get(key))?.[key];
+            context.refreshed = session?.renewals || 0;
+            context.entry = candidate({ ...item, state: "in_progress", paused: false });
+            context.source = await restoreInstaller(job, context.entry, session?.binding);
+          }
+          const { source, entry } = context;
+          await activity(job, source, context.refreshed, true);
           const url = await requestTicket(source, entry);
           message = { action: "file-renew", transferId: job.transferId };
           if (url) {
             entry.url = url;
             Object.assign(message, { url, file: entry.file });
-            if (chrome.storage.session)
-              await chrome.storage.session.set({ [keyFor(job.id)]: { renewals: ++refreshed } });
+            await activity(job, source, ++context.refreshed);
           }
           continue;
         }
@@ -287,11 +353,18 @@
   }
 
   async function monitor(job, entry) {
+    const source = entry && takeSource(entry);
+    const context = { entry, source, refreshed: 0 };
+    if (source?.build) {
+      job.build = source.build;
+      await chrome.storage.local.set({ [keyFor(job.id)]: job });
+    }
+    await activity(job, source, 0);
     for (let attempt = 0; attempt < 4; attempt++) {
       let state;
       try {
         // Never submit twice, even if the initial acknowledgement was lost.
-        state = await watch(job, attempt === 0 ? entry : undefined);
+        state = await watch(job, context, attempt === 0 && Boolean(entry));
       } catch {
         if (!job.checking) {
           job.checking = true;
@@ -382,6 +455,7 @@
   chrome.permissions.onAdded.addListener(permission => {
     if (permission.permissions?.includes("downloads")) install();
   });
+  chrome.runtime.onStartup?.addListener(() => recover().catch(() => {}));
   chrome.alarms.onAlarm.addListener(alarm => {
     if (alarm.name === updateAlarm) recover().catch(() => {});
   });

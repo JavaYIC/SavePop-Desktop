@@ -20,7 +20,7 @@ function signal() {
 }
 
 async function browser({ change = {}, rules = defaults, finish = "completed", initial = {}, pauseError = false,
-  during, permission = true, lost = false, reply } = {}) {
+  during, permission = true, lost = false, reply, beforeRecovery } = {}) {
   const item = { ...sample, ...change };
   const sent = [], actions = [], records = [];
   const store = { ...initial };
@@ -68,6 +68,7 @@ async function browser({ change = {}, rules = defaults, finish = "completed", in
     setTimeout(fn, delay) { if (delay === 1250 || delay === 2500) queueMicrotask(fn); }, clearTimeout() {} };
   vm.runInNewContext(targets, env);
   vm.runInNewContext(script, env);
+  beforeRecovery?.(chrome, downloads);
   await setImmediate();
   return { actions, sent, records, item, env, store, downloads,
     async start() { downloads.onCreated.send({ ...item }); await setImmediate(); assert.equal(env.requests, 0); } };
@@ -259,6 +260,76 @@ test("only a trusted click on the exact Windows button authorizes the same docum
   button.isConnected = false;
   onMessage.send(message, sender, () => {});
   assert.equal(clicks, 1);
+});
+
+test("recovery uses only the one visible personal Windows installer of the authorized build", () => {
+  const window = {}; window.top = window;
+  const onMessage = signal();
+  let visible = true, edition = "Individual License Installer", clicks = 0;
+  const button = { isConnected: true, getAttribute: () => label, checkVisibility: () => visible,
+    closest: () => ({ parentElement: { closest: () => ({ querySelector: () => ({ textContent: edition }) }) } }),
+    click() { clicks++; } };
+  const buttons = [button];
+  const env = { location: { href: official }, window, crypto, URL,
+    document: { addEventListener() {}, querySelectorAll: () => buttons },
+    chrome: { runtime: { id: "extension", onMessage, sendMessage: async () => {} } } };
+  vm.runInNewContext(targets, env);
+  vm.runInNewContext(script, env);
+  const bind = requested => {
+    let result;
+    onMessage.send({ action: "installer-rebind", label: requested }, sender, value => { result = value; });
+    return result;
+  };
+  assert.equal(bind(label.replace("171", "153")), null);
+  visible = false; assert.equal(bind(label), null);
+  visible = true; buttons.push(button); assert.equal(bind(label), null); buttons.pop();
+  edition = "Organization License Installer"; assert.equal(bind(label), null);
+  edition = "Individual License Installer";
+  const key = bind(label);
+  assert.ok(key);
+  assert.equal(clicks, 0);
+  onMessage.send({ action: "installer-refresh", key }, sender, () => {});
+  edition = "Organization License Installer";
+  onMessage.send({ action: "installer-refresh", key }, sender, () => {});
+  assert.equal(clicks, 1);
+});
+
+test("worker and cold Edge restarts preserve the transfer and allow the approved installer to renew", async () => {
+  const first = await browser({ change: ticket });
+  first.env.chrome.runtime.onMessage.send({ ...source, individual: true }, sender);
+  await first.start();
+  const initial = JSON.parse(first.records.at(-1));
+  assert.equal(initial["handoff:20"].build, "2026.2.171.62392");
+  assert.doesNotMatch(JSON.stringify(initial), /https|first|Installer|same-click|approved-document/);
+  for (const cold of [false, true]) {
+    const calls = [];
+    const restored = await browser({ initial, change: { ...ticket, state: "interrupted", error: "USER_CANCELED" },
+      finish: m => m.action === "file-status" ? "renew" : "completed",
+      beforeRecovery(chrome, downloads) {
+        const binding = { tab: 3, documentId: sender.documentId, key: source.key };
+        chrome.storage.session = { get: async key => cold ? {} : { [key]: { binding } },
+          set: async () => {}, remove: async () => {} };
+        if (cold) chrome.runtime.onMessage.send({ action: "installer-page" }, { ...sender, documentId: "restored" });
+        chrome.tabs = { async sendMessage(tab, request, options) {
+          calls.push(request.action);
+          assert.equal(options.documentId, cold ? "restored" : sender.documentId);
+          if (request.action === "installer-rebind") {
+            assert.equal(request.label, label);
+            return "new-binding";
+          }
+          assert.equal(request.key, cold ? "new-binding" : source.key);
+          downloads.onCreated.send({ ...sample, ...ticket, id: 21, finalUrl: original + "?fresh" });
+          return true;
+        } };
+      }
+    });
+    assert.deepEqual(calls, cold ? ["installer-rebind", "installer-refresh"] : ["installer-refresh"]);
+    assert.deepEqual(restored.actions, ["renewal"]);
+    assert.deepEqual(restored.sent.map(m => m.action).filter(a => a !== "file-rules"), ["file-status", "file-renew"]);
+    assert.equal(restored.sent.at(-1).transferId, first.sent[1].transferId);
+    assert.equal(restored.sent.at(-1).url, original + "?fresh");
+    assert.deepEqual(restored.store, {});
+  }
 });
 
 test("a renewed server URL is returned on the existing transfer, never a second queue entry", async () => {
