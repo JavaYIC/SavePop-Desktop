@@ -183,13 +183,18 @@ async function connect(endpoint) {
   };
 }
 
-async function openPopup(targets) {
+async function extensionTarget(targets, popup = false) {
   const manifest = JSON.parse(await readFile(path.join(extension, "manifest.json"), "utf8"));
   const id = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex").slice(0, 32)
     .replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
   const url = name => `chrome-extension://${id}/${name}`;
-  const find = name => waitFor(async () => (await targets()).find(tab => tab.url === url(name)), name);
-  const worker = await connect((await find(manifest.background.service_worker)).webSocketDebuggerUrl);
+  const name = popup ? manifest.action.default_popup : manifest.background.service_worker;
+  const target = await waitFor(async () => (await targets()).find(tab => tab.url === url(name)), name);
+  return connect(target.webSocketDebuggerUrl);
+}
+
+async function openPopup(targets) {
+  const worker = await extensionTarget(targets);
   try {
     const opened = await worker.send("Runtime.evaluate", {
       expression: "chrome.action.openPopup()", awaitPromise: true, userGesture: true
@@ -198,7 +203,7 @@ async function openPopup(targets) {
   } finally {
     worker.close();
   }
-  return connect((await find(manifest.action.default_popup)).webSocketDebuggerUrl);
+  return extensionTarget(targets, true);
 }
 
 async function toggleSite(targets, hide) {
@@ -290,16 +295,38 @@ try {
     const history = async () => JSON.parse(await readFile(path.join(process.env.SAVEPOP_DATA_DIR, "downloads.json"),
       "utf8").catch(() => "[]"));
     const click = async index => {
-      const point = await evaluate('(() => {const r=document.links[' + index + '].getBoundingClientRect();return {x:r.x+16,y:r.y+12};})()');
-      for (const type of ["mousePressed", "mouseReleased"])
+      const point = await evaluate('(() => {const link=document.links[' + index + '],r=link.getBoundingClientRect();' +
+        'const x=r.x+r.width/2,y=r.y+r.height/2;return document.elementFromPoint(x,y)===link && {x,y};})()');
+      assert.ok(point, "fixture download link must be visible and clickable");
+      for (const type of ["mouseMoved", "mousePressed", "mouseReleased"])
         await cdp.send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
     };
     const found = async (folder, name) => (await readFile(path.join(folder, name)).catch(() => null))?.equals(fileBytes);
     await click(0);
     await waitFor(() => found(process.env.SAVEPOP_DOWNLOADS_DIR, "direct.gz"), "SavePop handoff with identical GZ bytes");
     assert.ok(segments > 1, "SavePop used multiple GET ranges");
-    await click(1);
-    await waitFor(() => found(edgeFolder, "edge.bin"), "unselected format saved by Edge");
+    // Publication precedes the extension's next status poll. Wait for Edge's
+    // own terminal event before starting a second, unrelated download.
+    const worker = await extensionTarget(targets);
+    try {
+      const downloads = async () => (await worker.send("Runtime.evaluate", {
+        expression: "chrome.downloads.search({}).then(items => items.map(i => ({" +
+          "name:new URL(i.url).pathname,state:i.state,error:i.error,danger:i.danger})))",
+        awaitPromise: true, returnByValue: true
+      })).result.value;
+      try {
+        await waitFor(async () => (await downloads()).some(item => item.name === "/direct.gz" &&
+          item.state === "interrupted" && item.error === "USER_CANCELED"), "original Edge transfer canceled");
+        await click(1);
+        await waitFor(async () => (await downloads()).some(item => item.name === "/edge.bin" &&
+          item.state === "complete") && await found(edgeFolder, "edge.bin"), "unselected format saved by Edge");
+      } catch (error) {
+        console.error("Isolated browser downloads", await downloads());
+        throw error;
+      }
+    } finally {
+      worker.close();
+    }
     assert.ok(!await found(edgeFolder, "direct.gz"), "Edge did not publish a duplicate");
     assert.ok(!(await history()).some(row => row.title === "edge.bin"), "no unselected entry in SavePop");
     await click(2);
