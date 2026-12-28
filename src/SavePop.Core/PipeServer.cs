@@ -45,8 +45,8 @@ public sealed class PipeServer : IAsyncDisposable
                     {
                         { TransferId: { } id } when FileCaptureRules.ValidRequest(request) => request.Action switch
                         {
-                            "file" => await queue.EnqueueFileAsync(id, request.Url!, request.File!, requestTimeout.Token, request.CanRenew)
-                                .ConfigureAwait(false),
+                            "file" or "file-restore" => await queue.EnqueueFileAsync(id, request.Url!, request.File!,
+                                requestTimeout.Token, request.CanRenew, restore: request.Action == "file-restore").ConfigureAwait(false),
                             "file-renew" => queue.RenewFile(id, request.Url, request.File),
                             "file-status" => queue.FileStatus(id),
                             _ => queue.Cancel(id, fileOnly: true)

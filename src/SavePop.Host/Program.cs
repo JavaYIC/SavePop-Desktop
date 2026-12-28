@@ -27,7 +27,7 @@ internal static class Program
                 byte[]? data = await BridgeFrames.ReadAsync(input);
                 if (data is null) return 0;
                 reply = await HandleAsync(data);
-                if (reply.FileState is not ("running" or "renew")) break;
+                if (reply.FileState is not ("running" or "renew" or "restore")) break;
                 await BridgeFrames.WriteAsync(output, JsonSerializer.SerializeToUtf8Bytes(reply, Json));
             }
         }

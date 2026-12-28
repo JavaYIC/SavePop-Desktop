@@ -56,7 +56,8 @@ public sealed record FileCaptureRules(bool Enabled = true, string Extensions = "
         request is { TransferId: { } id, Media: null, Sound: null, Format: null, Title: null } && id != Guid.Empty &&
         request switch
         {
-            { Action: "file", File: { } file } => ValidFile(file) && BridgeFrames.ReadSource(request.Url) is not null,
+            { Action: "file" or "file-restore", File: { } file } =>
+                ValidFile(file) && BridgeFrames.ReadSource(request.Url) is not null,
             { Action: "file-renew", CanRenew: false, File: { } file } =>
                 ValidFile(file) && BridgeFrames.ReadSource(request.Url) is not null,
             { Action: "file-status" or "file-abort" or "file-renew", CanRenew: false, Url: null, File: null } => true,

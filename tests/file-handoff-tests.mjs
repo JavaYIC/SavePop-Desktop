@@ -194,6 +194,27 @@ test("desktop failure, deliberate cancellation and manual Edge resume are distin
   assert.deepEqual(view.actions, ["pause"]);
 });
 
+test("desktop crash recovery requires its explicit request and a matching safe Edge record", async () => {
+  const job = { id: sample.id, startTime: sample.startTime, transferId: crypto.randomUUID() };
+  for (const change of [{}, { danger: "dangerous" }, { startTime: "other" }, { incognito: true }, { byExtensionId: "other" }]) {
+    let sent = false;
+    const restored = await browser({ initial: { "handoff:20": job }, change: { paused: true, ...change },
+      finish: m => {
+        if (m.action === "file-restore") { sent = true; return "running"; }
+        return sent ? "completed" : "restore";
+      } });
+    if (Object.keys(change).length) {
+      assert.deepEqual(restored.sent.map(m => m.action), ["file-status"]);
+      assert.deepEqual(restored.actions, []);
+    } else {
+      assert.deepEqual(restored.sent.map(m => m.action), ["file-status", "file-restore", "file-status"]);
+      assert.ok(restored.sent.every(m => m.transferId === job.transferId));
+      assert.equal(restored.sent[1].url, sample.finalUrl);
+      assert.deepEqual(restored.actions, ["cancel"]);
+    }
+  }
+});
+
 test("lost acknowledgement and a worker restart reconcile the same task without resubmission", async () => {
   const view = await browser({ lost: true });
   await view.start();

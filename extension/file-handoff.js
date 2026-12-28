@@ -284,14 +284,28 @@
         file: context.entry.file, ...(context.source && { canRenew: true }) } : status;
       while (true) {
         const response = await exchange(port, message);
-        if (message.action === "file" && response?.fileState === "declined") return "failed";
+        if (["file", "file-restore"].includes(message.action) && response?.fileState === "declined") return "failed";
         // A timeout or bad reply says nothing about ownership. Only a desktop
         // verdict (including a positive "missing") may hand a paused file back.
-        if (!response?.ok || !["running", "renew", "failed", "missing", "completed", "canceled", "duplicate"]
+        if (!response?.ok || !["running", "renew", "restore", "failed", "missing", "completed", "canceled", "duplicate"]
           .includes(response.fileState)) throw new Error("Unconfirmed desktop state");
         if (job.checking) {
           delete job.checking;
           await chrome.storage.local.set({ [keyFor(job.id)]: job });
+        }
+        if (response.fileState === "restore") {
+          // Only the desktop can request crash recovery. Never replay a URL
+          // from storage, or create a new ID when the original is unavailable.
+          const item = await current(job);
+          const reason = releaseReason(item);
+          if (reason) return reason;
+          const original = item && candidate({ ...item, state: "in_progress", paused: false });
+          if (!original) return "failed";
+          const key = keyFor(job.id);
+          const session = (await chrome.storage.session?.get(key))?.[key];
+          message = { action: "file-restore", transferId: job.transferId, url: original.url, file: original.file,
+            ...((context.source || job.build || session?.binding) && { canRenew: true }) };
+          continue;
         }
         if (response.fileState === "renew") {
           const item = await current(job);
@@ -337,7 +351,8 @@
     const item = await current(job);
     const held = item?.state === "in_progress" && item.paused;
     const restorable = item?.state === "interrupted" && item.canResume && item.error?.startsWith("NETWORK_");
-    if (item?.danger === "safe" && state !== "blocked" && state !== "browser") {
+    if (item?.danger === "safe" && !item.incognito && !item.byExtensionId &&
+        state !== "blocked" && state !== "browser") {
       if (state === "completed" || state === "canceled" || state === "duplicate") {
         if (held) await chrome.downloads.cancel(job.id);
       } else if (held || restorable) {

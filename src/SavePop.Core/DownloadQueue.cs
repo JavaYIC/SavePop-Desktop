@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using static SavePop.Protocol.BridgeFrames;
@@ -51,6 +53,10 @@ public sealed record DownloadState(
     public PostSelection? Media { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Protocol.BrowserFile? File { get; init; }
+    // Present only until the desktop records a final outcome. Bind a crash
+    // recovery to the original Edge transfer without storing its signed URL.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? HandoffProof { get; init; }
 }
 
 internal sealed record DownloadProgress(DownloadStatus Status, double? Percent = null,
@@ -72,6 +78,8 @@ public sealed class DownloadQueue : IAsyncDisposable
         public PostMedia? Media { get; init; }
         public Protocol.BrowserFile? File { get; init; }
         public bool CanRenew { get; init; }
+        public bool RecoverCheckpoint { get; init; }
+        public Uri? RenewedSource { get; set; }
         public FileRenewal? Renewal { get; set; }
         public TikTokSound? PageSound { get; init; }
         public CancellationTokenSource Stop { get; } = new();
@@ -279,14 +287,20 @@ public sealed class DownloadQueue : IAsyncDisposable
     }
 
     internal Task<BridgeReply> EnqueueFileAsync(Guid id, string url, Protocol.BrowserFile file, CancellationToken token,
-        bool canRenew = false) =>
+        bool canRenew = false, bool restore = false) =>
         ScheduleAsync(() =>
         {
+            var prior = history.GetValueOrDefault(id);
+            if (restore && (prior is null || prior.Status != DownloadStatus.Failed || active.ContainsKey(id)))
+                return FileStatus(id);
             if (id == Guid.Empty || ReadSource(url) is not { } source ||
                 !FileCaptureRules.Read(Path.GetDirectoryName(historyPath)!).Accepts(file))
                 return new(false, "此文件不在接管范围内。") { FileState = "declined" };
-            if (history.ContainsKey(id) || removedFiles.Contains(id))
+            if (!restore && (prior is not null || removedFiles.Contains(id)))
                 return new(false, "此接管请求已处理。");
+            string proof = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{id:N}|{source.AbsoluteUri}")));
+            if (restore && (prior!.File != file || prior.HandoffProof != proof || !HasFileCheckpoint(prior)))
+                return new(false, "无法确认原下载或断点。") { FileState = "declined" };
 
             foreach (var current in active.Values)
             {
@@ -302,15 +316,25 @@ public sealed class DownloadQueue : IAsyncDisposable
 
             // Expiring parameters and opaque download endpoints belong only to this process.
             string? retry = FileRetryUrl(source, file);
-            var selected = new DownloadPreferences(preferences.DownloadsDirectory,
+            var selected = prior?.Preferences ?? new DownloadPreferences(preferences.DownloadsDirectory,
                 MaximumConcurrentDownloads: preferences.MaximumConcurrentDownloads);
             var row = new DownloadState(id, retry ?? source.GetLeftPart(UriPartial.Authority) + "/",
-                file.Name, DownloadStatus.Queued, null, null, null, DateTimeOffset.UtcNow,
+                file.Name, DownloadStatus.Queued, null, null, null, prior?.CreatedAt ?? DateTimeOffset.UtcNow,
                 RetryUrl: retry, Preferences: selected)
-            { File = file };
-            var reply = QueueJob(source, row, selected, canRenew: canRenew);
+            { File = file, HandoffProof = proof };
+            var reply = QueueJob(source, row, selected, canRenew: canRenew, recoverCheckpoint: restore);
             return reply with { FileState = reply.Ok ? "running" : "declined" };
         }, token);
+
+    private static bool HasFileCheckpoint(DownloadState row)
+    {
+        if (row.HandoffProof is not { Length: 64 } || row.Preferences is not { } saved || row.File is null) return false;
+        try
+        {
+            return SavePopStorage.ExistingDirectWork(saved, row.Id) is { } work && Mp4ResumeCheckpoint.SavedBytes(work) > 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return false; }
+    }
 
     private static string? FileRetryUrl(Uri source, Protocol.BrowserFile file) =>
         source.Query.Length == 0 && FileCaptureRules.ValidFile(file) &&
@@ -322,6 +346,7 @@ public sealed class DownloadQueue : IAsyncDisposable
         DownloadState? row;
         lock (gate)
         {
+            if (historyUnreadable) return new(false, "暂时无法确认下载记录。");
             if (!history.TryGetValue(id, out row) || row.File is null)
                 return new(true) { FileState = removedFiles.Contains(id) ? "canceled" : "missing" };
             if (active.TryGetValue(id, out var job) && !job.UserCanceled &&
@@ -332,7 +357,7 @@ public sealed class DownloadQueue : IAsyncDisposable
         var state = row.Status switch
         {
             DownloadStatus.Completed => HasPublishedFile(row.FilePath, row.File.Bytes) ? "completed" : "failed",
-            DownloadStatus.Failed => "failed",
+            DownloadStatus.Failed => HasFileCheckpoint(row) ? "restore" : "failed",
             DownloadStatus.Canceled or DownloadStatus.Canceling => "canceled",
             _ => "running"
         };
@@ -351,7 +376,9 @@ public sealed class DownloadQueue : IAsyncDisposable
             await Task.WhenAny(response, Task.Delay(TimeSpan.FromSeconds(8), token)).ConfigureAwait(false);
             if (!response.IsCompleted)
                 Update(job, row => row with { Detail = "请回原页再点同一下载按钮" });
-            return await response.ConfigureAwait(false);
+            var next = await response.ConfigureAwait(false);
+            if (next is not null) job.RenewedSource = next;
+            return next;
         }
         catch (TimeoutException) { return null; }
         finally { lock (gate) job.Renewal = null; }
@@ -536,6 +563,7 @@ public sealed class DownloadQueue : IAsyncDisposable
                 Percent = null,
                 Detail = null,
                 FilePath = null,
+                HandoffProof = null,
                 CanRetry = false,
                 RequiresYouTubeSignIn = false,
                 CompletedAt = null,
@@ -596,10 +624,13 @@ public sealed class DownloadQueue : IAsyncDisposable
         {
             Status = DownloadStatus.Canceling,
             Detail = "正在取消",
+            HandoffProof = null,
             BytesPerSecond = null,
             EstimatedRemaining = null
         };
         job.Cancellation = job.Stop.CancelAsync();
+        // A crash while the worker is unwinding must not revive an explicit cancellation.
+        if (job.File is not null) PersistTerminalStates();
     }
 
     // Only the desktop can request removal. Never pass a downloaded file path to the delete operation.
@@ -677,7 +708,8 @@ public sealed class DownloadQueue : IAsyncDisposable
 
     // The caller holds gate until both the durable queue record and the live job are in place.
     private BridgeReply QueueJob(Uri source, DownloadState row, DownloadPreferences jobPreferences,
-        YouTubeSession.Selection? youTubeLogin = null, TikTokSound? pageSound = null, bool canRenew = false)
+        YouTubeSession.Selection? youTubeLogin = null, TikTokSound? pageSound = null, bool canRenew = false,
+        bool recoverCheckpoint = false)
     {
         if (CheckReady() is { } blocked) return blocked;
         string? localVideo = null;
@@ -725,7 +757,8 @@ public sealed class DownloadQueue : IAsyncDisposable
             LocalVideo = localVideo,
             Selection = row.Media,
             File = row.File,
-            CanRenew = canRenew
+            CanRenew = canRenew,
+            RecoverCheckpoint = recoverCheckpoint
         };
         AddJob(job);
         StartPendingJobs();
@@ -804,7 +837,7 @@ public sealed class DownloadQueue : IAsyncDisposable
                 ? await BrowserFileDownloader.DownloadAsync(job.Source, job.Id, job.Preferences,
                     file, Report, job.Stop.Token,
                     job.CanRenew ? (expired, token) => WaitForFileLinkAsync(job, expired, token) : null,
-                    PreviousFile(job)).ConfigureAwait(false)
+                    job.RecoverCheckpoint ? null : PreviousFile(job), job.RecoverCheckpoint).ConfigureAwait(false)
                 : await downloader.DownloadAsync(job.Source, job.Id, job.Preferences,
                     title => Update(job, item => item with { Title = CleanTitle(title, job.Source.Host) }),
                     Report, job.Stop.Token, job.YouTubeLogin, job.LocalVideo, media, job.PageSound).ConfigureAwait(false);
@@ -888,13 +921,14 @@ public sealed class DownloadQueue : IAsyncDisposable
             retrySources.Remove(job.Id);
         }
         else
-            retrySources[job.Id] = job.Source;
+            retrySources[job.Id] = job.RenewedSource ?? job.Source;
 
         history[job.Id] = history[job.Id] with
         {
             Status = status,
             Detail = detail,
             FilePath = filePath,
+            HandoffProof = null,
             RequiresYouTubeSignIn = requiresYouTubeSignIn,
             Percent = completed ? 100 : null,
             CompletedAt = completed ? DateTimeOffset.UtcNow : null,
@@ -1033,14 +1067,17 @@ public sealed class DownloadQueue : IAsyncDisposable
             healthy = false;
             row = row with { FilePath = null };
         }
-        if (row.Status is DownloadStatus.Queued or DownloadStatus.Preparing or DownloadStatus.Downloading
+        if (row.Status == DownloadStatus.Canceling && row.File is not null)
+            row = row with { Status = DownloadStatus.Canceled, HandoffProof = null, Detail = "已取消下载。" };
+        else if (row.Status is DownloadStatus.Queued or DownloadStatus.Preparing or DownloadStatus.Downloading
             or DownloadStatus.Merging or DownloadStatus.Canceling)
         {
             row = row with
             {
                 Status = DownloadStatus.Failed,
                 Percent = null,
-                Detail = retryUrl is not null || validLocal ? "上次任务中断，可以重试。" : "上次下载中断，请从网页重新发起。"
+                Detail = HasFileCheckpoint(row) ? "已保留断点，请打开 Edge 以恢复原下载。" :
+                    retryUrl is not null || validLocal ? "上次任务中断，可以重试。" : "上次下载中断，请从网页重新发起。"
             };
         }
         return row with

@@ -8,7 +8,8 @@ internal static class BrowserFileDownloader
 {
     public static async Task<string> DownloadAsync(Uri source, Guid id, DownloadPreferences preferences,
         BrowserFile file, Action<DownloadProgress> report, CancellationToken token,
-        Func<Uri, CancellationToken, Task<Uri?>>? renew = null, Guid? previousId = null)
+        Func<Uri, CancellationToken, Task<Uri?>>? renew = null, Guid? previousId = null,
+        bool recoverCheckpoint = false)
     {
         if (id == Guid.Empty || !FileCaptureRules.ValidFile(file) || BridgeFrames.ReadSource(source.AbsoluteUri) is null)
             throw new DownloadException("浏览器提供的文件信息无效。");
@@ -25,7 +26,7 @@ internal static class BrowserFileDownloader
             File.Delete(Path.Combine(work, "payload.tmp"));
             var earlier = previousId is { } prior && prior != id
                 ? SavePopStorage.ExistingDirectWork(preferences, prior) : null;
-            string path = await TransferAsync(source, file, work, report, token, renew, earlier);
+            string path = await TransferAsync(source, file, work, report, token, renew, earlier, recoverCheckpoint);
             long bytes = new FileInfo(path).Length;
             string extension = Path.GetExtension(file.Name);
             if (bytes <= 0 || (file.Bytes > 0 && bytes != file.Bytes) ||
@@ -79,11 +80,14 @@ internal static class BrowserFileDownloader
 
     private static async Task<string> TransferAsync(Uri source, BrowserFile file, string work,
         Action<DownloadProgress> report, CancellationToken token, Func<Uri, CancellationToken, Task<Uri?>>? renew,
-        string? earlier)
+        string? earlier, bool recoverCheckpoint)
     {
-        long previous = Mp4ResumeCheckpoint.SavedBytes(work);
-        long? offlineSince = null;
-        long atOutage = 0;
+        long initial = Mp4ResumeCheckpoint.SavedBytes(work);
+        if (recoverCheckpoint && initial == 0)
+            throw new DownloadException("原下载断点已不可用。");
+        long previous = recoverCheckpoint ? 0 : initial;
+        long? offlineSince = recoverCheckpoint ? Stopwatch.GetTimestamp() : null;
+        long atOutage = recoverCheckpoint ? initial : 0;
         int failures = 0, renewals = 0;
         while (true)
         {

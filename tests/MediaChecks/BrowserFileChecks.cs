@@ -138,6 +138,7 @@ internal static class BrowserFileChecks
                 }
             }
             await CheckBridge(output, origin, file, bytes, check, stop.Token);
+            await CheckCrashRecovery(output, temporary, small, piece, check, stop.Token);
             var interrupted = Guid.NewGuid();
             string afterRestart = Path.Combine(output, "reopen");
             await using (var first = new DownloadQueue(afterRestart, afterRestart, afterRestart))
@@ -241,6 +242,61 @@ internal static class BrowserFileChecks
                 catch (IOException) when (path is "/redirect" or "/whole" or "/renew") { }
             }
         }
+    }
+
+    private static async Task CheckCrashRecovery(string root, Uri link, BrowserFile file, byte[] bytes,
+        Action<bool, string> check, CancellationToken token)
+    {
+        var directory = Path.Combine(root, "crash-recovery");
+        string history = Path.Combine(directory, "downloads.json");
+        Guid id = Guid.NewGuid();
+        string pending;
+        await using (var first = new DownloadQueue(directory, directory, directory))
+        {
+            check((await first.EnqueueFileAsync(id, link.AbsoluteUri, file, token, canRenew: true)).Ok,
+                "crash fixture admitted");
+            while (first.FileStatus(id).FileState == "running") await Task.Delay(20, token);
+            pending = File.ReadAllText(history);
+            check(first.FileStatus(id).FileState == "renew" && !pending.Contains("?old") &&
+                pending.Contains("handoffProof"), "the persisted admission contains a proof but no signed URL");
+        }
+        var web = JsonSerializerOptions.Web;
+        var captured = JsonSerializer.Deserialize<DownloadState[]>(pending, web)!.Single();
+        File.WriteAllText(history, JsonSerializer.Serialize(new[] { captured with { Status = DownloadStatus.Canceling } }, web));
+        await using (var canceled = new DownloadQueue(directory, directory, directory))
+        {
+            check(canceled.FileStatus(id).FileState == "canceled" && canceled.Snapshot().Single().HandoffProof is null &&
+                (await canceled.EnqueueFileAsync(id, link.AbsoluteUri, file, token, true, true)).FileState == "canceled",
+                "an exit during cancellation cannot restart a browser download even with a valid checkpoint");
+        }
+
+        // Emulate an abrupt exit by retaining the admission but not the graceful shutdown record.
+        File.WriteAllText(history, pending);
+        await using var reopened = new DownloadQueue(directory, directory, directory);
+        string journal = Path.Combine(SavePopStorage.ExistingDirectWork(captured.Preferences!, id)!, ".savepop-resume.json");
+        byte[] checkpoint = File.ReadAllBytes(journal);
+        File.WriteAllText(journal, "{");
+        check(reopened.FileStatus(id).FileState == "failed" &&
+            (await reopened.EnqueueFileAsync(id, link.AbsoluteUri, file, token, true, true)).FileState == "declined",
+            "a damaged checkpoint does not authorize recovery or trigger another transfer");
+        File.WriteAllBytes(journal, checkpoint);
+        check(reopened.FileStatus(id).FileState == "restore" &&
+            (await reopened.EnqueueFileAsync(id, new Uri(link, "?other").AbsoluteUri, file, token, true, true)).FileState == "declined" &&
+            (await reopened.EnqueueFileAsync(id, link.AbsoluteUri, file with { Name = "wrong.zip" }, token, true, true)).FileState == "declined" &&
+            (await reopened.EnqueueFileAsync(Guid.NewGuid(), link.AbsoluteUri, file, token, true, true)).FileState == "missing",
+            "recovery rejects different URLs, filenames and transfer IDs without starting a new task");
+        check((await reopened.EnqueueFileAsync(id, link.AbsoluteUri, file, token, canRenew: true, restore: true)).Ok,
+            "authorized Edge recovery readmits the same transfer");
+        while (reopened.FileStatus(id).FileState == "running") await Task.Delay(20, token);
+        check(reopened.FileStatus(id).FileState == "renew" &&
+            reopened.RenewFile(id, new Uri(link, "?fresh").AbsoluteUri, file).Ok,
+            "an expired link after a restart renews against the saved checkpoint");
+        while (reopened.FileStatus(id).FileState is "running" or "renew") await Task.Delay(20, token);
+        var row = reopened.Snapshot().Single();
+        check(row.Id == id && row.Status == DownloadStatus.Completed && row.HandoffProof is null &&
+            File.ReadAllBytes(row.FilePath!).SequenceEqual(bytes) && !File.ReadAllText(history).Contains("/renew?") &&
+            (await reopened.EnqueueFileAsync(id, link.AbsoluteUri, file, token, true, true)).FileState == "completed",
+            "replayed recovery after publication reports the original result, with no new row or download");
     }
 
     private static async Task CheckOutage(string output, byte[] bytes, string mode, Action<bool, string> check)
