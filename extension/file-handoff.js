@@ -441,23 +441,34 @@
   }
 
   function created(item) {
-    if (item.state !== "in_progress" || item.incognito || item.byExtensionId || item.paused) return;
+    if (!Number.isInteger(item.id) || !item.startTime || item.state !== "in_progress" || item.incognito ||
+        item.byExtensionId || item.paused || (item.danger && item.danger !== "safe")) return;
     // Chromium often supplies the path in onChanged. Only track newly created
     // downloads, not a pre-existing item the user happened to resume.
     if (item.filename) run(item.id, () => start(item));
     else {
       pending.set(item.id, item.startTime);
-      setTimeout(() => pending.delete(item.id), 60000);
+      // Search can already see the filename before onChanged is delivered.
+      // Both paths must claim the same pending entry before they can run.
+      inspectPending(item.id, item.startTime).catch(() => {});
+      setTimeout(() => {
+        if (pending.get(item.id) === item.startTime) pending.delete(item.id);
+      }, 60000);
     }
+  }
+
+  async function inspectPending(id, startTime) {
+    const item = await current({ id, startTime });
+    if (pending.get(id) !== startTime || !item?.filename) return;
+    pending.delete(id);
+    run(id, () => start(item));
   }
 
   function changed(change) {
     if (!pending.has(change.id)) return;
     if (change.state && change.state.current !== "in_progress") return void pending.delete(change.id);
     if (!change.filename?.current) return;
-    const startTime = pending.get(change.id);
-    pending.delete(change.id);
-    run(change.id, async () => start(await current({ id: change.id, startTime })));
+    inspectPending(change.id, pending.get(change.id)).catch(() => {});
   }
 
   function install() {

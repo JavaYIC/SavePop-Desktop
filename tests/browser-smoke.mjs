@@ -292,6 +292,17 @@ try {
   if (fileCheck) {
     const edgeFolder = path.join(profile, "downloads");
     await cdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: edgeFolder });
+    // A brand new unpacked profile can inject the content script before
+    // registering its download listeners. Do not click before installation.
+    const background = await extensionTarget(targets);
+    try {
+      await waitFor(async () => (await background.send("Runtime.evaluate", {
+        expression: "chrome.downloads?.onCreated.hasListeners() && chrome.downloads?.onChanged.hasListeners()",
+        returnByValue: true
+      })).result.value, "Edge download listeners to be installed");
+    } finally {
+      background.close();
+    }
     const history = async () => JSON.parse(await readFile(path.join(process.env.SAVEPOP_DATA_DIR, "downloads.json"),
       "utf8").catch(() => "[]"));
     const click = async index => {

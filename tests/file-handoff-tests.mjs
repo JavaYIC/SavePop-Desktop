@@ -104,6 +104,27 @@ test("late filename yields one transfer with a leaf name and no persisted URL or
   assert.deepEqual(view.store, {});
 });
 
+test("a new Edge item already named in search is admitted once even without the filename event", async () => {
+  for (const race of [false, true]) {
+    const view = await browser();
+    const filename = { id: sample.id, filename: { current: sample.filename } };
+    view.downloads.onCreated.send({ ...view.item, filename: "" });
+    if (race) view.downloads.onChanged.send(filename);
+    await setImmediate();
+    assert.deepEqual(view.actions, ["pause", "cancel"]);
+    view.downloads.onChanged.send(filename);
+    await setImmediate();
+    assert.equal(view.sent.filter(message => message.action === "file").length, 1);
+  }
+  for (const change of [{ paused: true }, { state: "complete" }, { startTime: "other" }, { danger: "dangerous" }]) {
+    const view = await browser({ change });
+    view.downloads.onCreated.send({ ...sample, filename: "" });
+    await setImmediate();
+    assert.deepEqual(view.actions, []);
+    assert.deepEqual(view.sent, []);
+  }
+});
+
 test("unselected types and sites, unsafe or private downloads and unsupported schemes stay in Edge", async () => {
   for (const change of [{ filename: "book.docx" }, { incognito: true }, { byExtensionId: "other" },
     { danger: "dangerous" }, { danger: "uncommon" }, { paused: true }, { state: "complete" }, { url: "blob:https://example.org/x" },
