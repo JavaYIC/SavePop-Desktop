@@ -44,12 +44,14 @@ internal static class BrowserFileChecks
         var numbered = installer with { Name = installer.Name.Replace(".exe", " (1).exe") };
         var firstUrl = new Uri("https://installer.marvelousdesigner.com/windows/setup?first");
         var nextUrl = new Uri("https://installer.marvelousdesigner.com/windows/setup?second");
-        check(BrowserFileDownloader.SameTransfer(firstUrl, installer, nextUrl, numbered) &&
-            !BrowserFileDownloader.SameTransfer(firstUrl, installer, nextUrl, numbered with { Bytes = 2 }) &&
-            !BrowserFileDownloader.SameTransfer(firstUrl, installer, nextUrl, numbered with { Site = "other.example" }) &&
-            !BrowserFileDownloader.SameTransfer(firstUrl, installer, new Uri(firstUrl, "/other?second"), numbered) &&
-            !BrowserFileDownloader.SameTransfer(new Uri("https://example.org/download?one"), file,
-                new Uri("https://example.org/download?two"), file),
+        string originalKey = BrowserFileDownloader.TransferKey(firstUrl, installer);
+        check(originalKey == BrowserFileDownloader.TransferKey(nextUrl, numbered) &&
+            originalKey != BrowserFileDownloader.TransferKey(nextUrl, numbered with { Bytes = 2 }) &&
+            originalKey != BrowserFileDownloader.TransferKey(nextUrl, numbered with { Site = "other.example" }) &&
+            originalKey != BrowserFileDownloader.TransferKey(new Uri(firstUrl, "/other?second"), numbered) &&
+            originalKey != BrowserFileDownloader.TransferKey(new Uri(firstUrl, "/windows/setup"), installer) &&
+            BrowserFileDownloader.TransferKey(new Uri("https://example.org/download?one"), file) !=
+                BrowserFileDownloader.TransferKey(new Uri("https://example.org/download?two"), file),
             "only matching versioned installer tickets collapse across queries and Edge suffixes");
         // Include the eight-second manual renewal hint in addition to the network checks.
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(28));
@@ -424,6 +426,16 @@ internal static class BrowserFileChecks
                 File.ReadAllBytes(path).SequenceEqual(expected) && row.RetryUrl is null &&
                 !File.ReadAllText(Path.Combine(folder, "downloads.json")).Contains("ephemeral"),
                 "file status confirms publication; signed parameters never enter history");
+            async Task CheckLateDuplicate(BridgeRequest original, string outcome)
+            {
+                var secondId = Guid.NewGuid();
+                var second = original with { TransferId = secondId };
+                check((await Send(second)) is { Ok: true, FileState: "duplicate" } &&
+                    (await Send(status with { TransferId = secondId })).FileState == "canceled" &&
+                    queue.Snapshot().All(item => item.Id != secondId),
+                    "a second Edge ID just after " + outcome + " does not enqueue or restart the file");
+            }
+            await CheckLateDuplicate(request, "completion");
             foreach (bool cancel in new[] { false, true })
             {
                 Guid freshId = Guid.NewGuid();
@@ -474,8 +486,14 @@ internal static class BrowserFileChecks
                     updated.FilePath is not null && File.ReadAllBytes(updated.FilePath).SequenceEqual(expected[..(3 * 64 * 1024)]) &&
                     !File.ReadAllText(Path.Combine(folder, "downloads.json")).Contains("/renew?"),
                     "renewal stays in the same queue row and honors cancellation: " + cancel);
+                if (cancel) await CheckLateDuplicate(first, "cancellation");
                 check((await queue.RemoveAsync(freshId)).Ok, "renewal job cleaned up");
             }
+            // The renewal prompt above already took eight seconds, beyond the short deduplication window.
+            var later = Guid.NewGuid();
+            check((await Send(request with { TransferId = later })) is { Ok: true, FileState: "running" } &&
+                (await queue.RemoveAsync(later, cancelActive: true, cancellationToken: token)).Ok,
+                "a later deliberate download is allowed after the window expires");
         }
         await using var restored = new DownloadQueue(folder, folder, folder);
         var saved = restored.Snapshot().Single();

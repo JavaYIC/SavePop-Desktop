@@ -77,6 +77,7 @@ public sealed class DownloadQueue : IAsyncDisposable
         public PostSelection? Selection { get; init; }
         public PostMedia? Media { get; init; }
         public Protocol.BrowserFile? File { get; init; }
+        public string? FileKey { get; init; }
         public bool CanRenew { get; init; }
         public bool RecoverCheckpoint { get; init; }
         public Uri? RenewedSource { get; set; }
@@ -97,6 +98,8 @@ public sealed class DownloadQueue : IAsyncDisposable
     private readonly Dictionary<Guid, Job> active = new();
     private readonly Dictionary<Guid, Uri> retrySources = new();
     private readonly Queue<Guid> removedFiles = new();
+    private readonly Queue<(long At, string Key)> recentHandoffs = new();
+    private static readonly TimeSpan HandoffWindow = TimeSpan.FromSeconds(5);
     private readonly HashSet<string> activeSources = new(StringComparer.Ordinal);
     private readonly LinkedList<Job> pending = new();
     private readonly string historyPath;
@@ -302,14 +305,24 @@ public sealed class DownloadQueue : IAsyncDisposable
             if (restore && (prior!.File != file || prior.HandoffProof != proof || !HasFileCheckpoint(prior)))
                 return new(false, "无法确认原下载或断点。") { FileState = "declined" };
 
+            string key = BrowserFileDownloader.TransferKey(source, file);
             foreach (var current in active.Values)
             {
-                if (current.UserCanceled || current.File is not { } original ||
-                    !BrowserFileDownloader.SameTransfer(current.Source, original, source, file)) continue;
+                if (current.UserCanceled || current.FileKey != key) continue;
                 // A real click can arrive just as the worker is recovering.
                 // Deliver it to the waiting job, never create a second writer.
                 if (current.Renewal is { } renewal && BrowserFileDownloader.SameResource(renewal.Expired, source))
                     renewal.Result.TrySetResult(source);
+                RememberStoppedFile(id);
+                return new(true) { FileState = "duplicate" };
+            }
+
+            // Edge can create another ID after the original has already stopped.
+            // Check after live renewals and never extend the window on a duplicate.
+            while (recentHandoffs.TryPeek(out var oldest) && Stopwatch.GetElapsedTime(oldest.At) >= HandoffWindow)
+                recentHandoffs.Dequeue();
+            if (!restore && recentHandoffs.Any(entry => entry.Key == key))
+            {
                 RememberStoppedFile(id);
                 return new(true) { FileState = "duplicate" };
             }
@@ -323,6 +336,11 @@ public sealed class DownloadQueue : IAsyncDisposable
                 RetryUrl: retry, Preferences: selected)
             { File = file, HandoffProof = proof };
             var reply = QueueJob(source, row, selected, canRenew: canRenew, recoverCheckpoint: restore);
+            if (reply.Ok && !restore)
+            {
+                recentHandoffs.Enqueue((Stopwatch.GetTimestamp(), key));
+                if (recentHandoffs.Count > 128) recentHandoffs.Dequeue();
+            }
             return reply with { FileState = reply.Ok ? "running" : "declined" };
         }, token);
 
@@ -757,6 +775,7 @@ public sealed class DownloadQueue : IAsyncDisposable
             LocalVideo = localVideo,
             Selection = row.Media,
             File = row.File,
+            FileKey = row.File is null ? null : BrowserFileDownloader.TransferKey(source, row.File),
             CanRenew = canRenew,
             RecoverCheckpoint = recoverCheckpoint
         };

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using SavePop.Protocol;
 
@@ -56,11 +57,8 @@ internal static class BrowserFileDownloader
 
     // Only this vendor's versioned installer is known to rotate its query.
     // On ordinary download endpoints the query can identify a different file.
-    internal static bool SameTransfer(Uri first, BrowserFile saved, Uri next, BrowserFile incoming)
+    internal static string TransferKey(Uri source, BrowserFile file)
     {
-        if (saved.Bytes != incoming.Bytes || saved.Site != incoming.Site) return false;
-        if (first.AbsoluteUri == next.AbsoluteUri && saved.Name == incoming.Name) return true;
-        if (saved.Bytes == 0) return false;
         static string OriginalName(string name)
         {
             string stem = Path.GetFileNameWithoutExtension(name);
@@ -69,13 +67,16 @@ internal static class BrowserFileDownloader
                 stem[(suffix + 2)..^1].All(char.IsAsciiDigit)
                 ? stem[..suffix] + Path.GetExtension(name) : name;
         }
-        string original = OriginalName(saved.Name);
-        if (original != OriginalName(incoming.Name)) return false;
-        return first.AbsoluteUri == next.AbsoluteUri ||
-            (first is { Scheme: "https", IsDefaultPort: true, IdnHost: "installer.marvelousdesigner.com" } &&
-             original.StartsWith("MarvelousDesigner_Personal_", StringComparison.Ordinal) &&
-             original.EndsWith("_Installer.exe", StringComparison.Ordinal) &&
-             SameResource(first, next));
+        string name = file.Bytes > 0 ? OriginalName(file.Name) : file.Name;
+        bool ticket = file.Bytes > 0 && source.Query.Length > 0 &&
+            source is { Scheme: "https", IsDefaultPort: true, IdnHost: "installer.marvelousdesigner.com" } &&
+            name.StartsWith("MarvelousDesigner_Personal_", StringComparison.Ordinal) &&
+            name.EndsWith("_Installer.exe", StringComparison.Ordinal);
+        // Keep only a digest in the recent-admission cache. A signed URL is
+        // distinct from an unsigned one, even on the approved installer host.
+        string address = ticket ? source.GetLeftPart(UriPartial.Path) + "?*" : source.AbsoluteUri;
+        string identity = FormattableString.Invariant($"{file.Site}\n{name}\n{file.Bytes}\n{address}");
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
     }
 
     private static async Task<string> TransferAsync(Uri source, BrowserFile file, string work,
