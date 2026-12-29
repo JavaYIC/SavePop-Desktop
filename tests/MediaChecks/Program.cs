@@ -13,6 +13,7 @@ var sandbox = Directory.CreateTempSubdirectory("SavePop-media-");
 try
 {
     YouTubeChecks.Run(sandbox.FullName, Check);
+    await YouTubeChecks.CheckStartsAsync(Check);
     PluginRules.Run(sandbox.FullName, Check);
     await ResumeRemovalChecks.Run(sandbox.FullName, Check);
     await BrowserFileChecks.Run(sandbox.FullName, Check);

@@ -2,6 +2,28 @@ using SavePop.Core;
 
 internal static class YouTubeChecks
 {
+    public static async Task CheckStartsAsync(Action<bool, string> check)
+    {
+        var gate = new YouTubeStartGate();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        var first = gate.WaitAsync(_ => throw new Exception("First download delayed"), timeout.Token);
+        check(first.IsCompletedSuccessfully, "first YouTube request starts immediately");
+        using var canceled = new CancellationTokenSource();
+        var pending = gate.WaitAsync(_ => { }, canceled.Token);
+        List<DownloadProgress> updates = [];
+        var next = gate.WaitAsync(updates.Add, timeout.Token);
+        check(!pending.IsCompleted && !next.IsCompleted && updates.Count == 1,
+            "concurrent YouTube player requests wait and report their status");
+        canceled.Cancel();
+        try { await pending; }
+        catch (OperationCanceledException) when (canceled.IsCancellationRequested) { }
+        check(pending.IsCanceled, "canceling a delayed YouTube job releases its turn");
+        await next;
+        check(elapsed.Elapsed >= TimeSpan.FromSeconds(5) && updates[^1].Detail is null,
+            "next YouTube request starts after the interval and clears the wait message");
+    }
+
     public static void Run(string sandbox, Action<bool, string> check)
     {
         var args = VideoDownloader.GetSelectionArguments(1080, true);

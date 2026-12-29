@@ -18,6 +18,7 @@ internal sealed class DownloadException(string message, bool retryLater = false,
 internal sealed class VideoDownloader(string toolsDirectory, PostNetwork? postNetwork = null)
 {
     private readonly PostNetwork postNetwork = postNetwork ?? new();
+    private readonly YouTubeStartGate youTubeStarts = new();
     private const string TitlePrefix = "SAVEPOP_TITLE:";
     private const string FilePrefix = "SAVEPOP_FILE:";
     private const string ProgressPrefix = "SAVEPOP_PROGRESS:";
@@ -393,6 +394,8 @@ internal sealed class VideoDownloader(string toolsDirectory, PostNetwork? postNe
             }
         }
 
+        if (attempt is not null || audioAttempt is not null)
+            await youTubeStarts.WaitAsync(updateProgress, cancellationToken).ConfigureAwait(false);
         int exitCode = await RunToolAsync(info, line =>
         {
             if (expectedItem is not null && line.StartsWith(ItemPrefix, StringComparison.Ordinal))
