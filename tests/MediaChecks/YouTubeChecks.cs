@@ -75,6 +75,16 @@ internal static class YouTubeChecks
             "verification requires user action, not repeated anonymous requests");
         check(login.Failure(null, false, audioOnly: true).Message.Contains("真人验证"),
             "original audio and video share human verification guidance");
+        var captcha = new YouTubeAttempt();
+        captcha.ObserveError("WARNING: [youtube] HTTP Error 403: Forbidden");
+        captcha.ObserveError("ERROR: [youtube] YouTube is requiring a captcha challenge before playback");
+        check(captcha.RequiresSignIn && !captcha.CanRecover &&
+            captcha.Failure(null, false).RequiresYouTubeSignIn &&
+            captcha.Failure(null, true, audioOnly: true).Message.Contains("真人验证"),
+            "player captcha without a login keyword stops network recovery and offers verification");
+        var captchaWarning = new YouTubeAttempt();
+        captchaWarning.ObserveError("WARNING: [youtube] captcha challenge");
+        check(!captchaWarning.RequiresSignIn, "an incidental warning does not demand verification");
         var machineCode = new YouTubeAttempt();
         machineCode.ObserveError("ERROR: [youtube] LOGIN_REQUIRED");
         check(machineCode.RequiresSignIn && !machineCode.CanRecover, "machine-readable login required state");
@@ -96,6 +106,16 @@ internal static class YouTubeChecks
         check(!throttle.CanRecover, "no automatic retry loop after rate limiting");
         throttle.ObserveError("ERROR: Sign in to confirm you're not a bot");
         check(!throttle.Failure(null, false).RequiresYouTubeSignIn, "rate limits take priority over login prompts");
+        foreach (var subject in new[] { "The current session", "Your account" })
+        {
+            var sessionLimit = new YouTubeAttempt();
+            sessionLimit.ObserveError("WARNING: HTTP Error 403: Forbidden");
+            sessionLimit.ObserveError($"ERROR: [youtube] {subject} has been rate-limited by YouTube for up to an hour.");
+            sessionLimit.ObserveError("ERROR: [youtube] Sign in to continue");
+            check(!sessionLimit.CanRecover && !sessionLimit.RequiresSignIn &&
+                sessionLimit.Failure(null, true).Message.Contains("限制请求"),
+                $"explicit YouTube rate limit suppresses retries and login advice: {subject}");
+        }
         var blocked = new YouTubeAttempt();
         blocked.ObserveError("ERROR: This video is DRM protected");
         check(!blocked.CanRecover && !blocked.RequiresSignIn, "protected content is not a connection error");
