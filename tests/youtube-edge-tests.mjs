@@ -136,6 +136,41 @@ test("normal YouTube tabs do not install player listeners or open a stream", asy
   }
 });
 
+test("playback checks the first buffered frame after metadata and rejects a resumed recording", async () => {
+  const script = await load("youtube-player.js");
+  for (const start of [0, 250]) {
+    const marker = "12345678-1234-1234-1234-123456789012";
+    const location = new URL(root + "/watch?v=" + task.id + "&t=1s#savepop-" + marker);
+    const frames = [], events = {};
+    const video = { currentTime: 0, duration: NaN, buffered: { length: 0 } };
+    const player = { classList: { contains: () => false }, querySelector: () => video,
+      getVideoData: () => ({ video_id: task.id }) };
+    const window = { addEventListener(k, fn) { events[k] = fn; }, removeEventListener() {} };
+    vm.runInNewContext(script, {
+      MediaSource: class {}, SourceBuffer: class {}, URL, location, window, self: window, top: window,
+      document: { ...window, getElementById: () => player },
+      setInterval(fn) { events.tick = fn; return 1; }, clearInterval() {}
+    });
+    const plan = { id: task.id, seconds: 2763 };
+    events.message({ source: window, origin: root, data: { plan, savePopPlayer: marker },
+      ports: [{ postMessage(m) { frames.push(m); }, close() {} }] });
+    events.tick();
+    video.duration = plan.seconds;
+    video.currentTime = start + 1;
+    video.buffered = { length: 1, start: () => start, end: () => start + 6 };
+    events.tick();
+    assert.equal(video.muted, true);
+    if (start === 0) {
+      assert.equal(video.currentTime, 0);
+      assert.equal(video.playbackRate, 2);
+      assert.ok(frames.every(m => m.kind === "progress"));
+    } else {
+      assert.equal(frames.at(-1).kind, "invalid");
+      assert.equal(video.currentTime, 251);
+    }
+  }
+});
+
 test("a private playback tab only forwards media after matching the job; encryption stops the capture", async () => {
   const events = {}, frames = [], marker = "12345678-1234-1234-1234-123456789012";
   class SourceBuffer { appendBuffer() { return true; } }

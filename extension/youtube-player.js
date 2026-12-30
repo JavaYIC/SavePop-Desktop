@@ -23,7 +23,7 @@
     const tracks = new WeakMap();
     const source = MediaSource.prototype, buffer = SourceBuffer.prototype;
     const add = source.addSourceBuffer, append = buffer.appendBuffer;
-    let stopped = false, timer, chosen = false, started = false, previous = 0;
+    let stopped = false, timer, chosen = false, started = false, checkedStart = false, previous = 0;
     let video = false, audio = false, last = Date.now(), lastReport = 0, finishedAt = 0;
     function stop(kind, seconds) {
       if (stopped) return;
@@ -87,11 +87,19 @@
       if (!started && current === id) {
         started = true;
         v.muted = true;
-        if (v.currentTime > 2) v.currentTime = 0;
         if (v.paused) v.play().catch(() => {});
       }
       if (v.error) return stop("unsupported");
       if (!Number.isFinite(v.duration) || Math.abs(v.duration - plan.seconds) > 1.5 || !v.buffered.length) return;
+      if (!checkedStart) {
+        // CurrentTime is often zero before the first ranges arrive. A seek
+        // after appending a resumed range would leave the file out of order.
+        if (v.buffered.start(0) > 0.5) return stop("invalid");
+        checkedStart = true;
+        if (v.currentTime > 0.1) v.currentTime = 0;
+        // Only this muted media element, never the account's player settings.
+        v.playbackRate = 2;
+      }
       const end = v.buffered.end(v.buffered.length - 1);
       if (end > previous) previous = end;
       if (v.currentTime > 12 && (!video || !audio)) return stop("unsupported");

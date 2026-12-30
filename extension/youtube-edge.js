@@ -177,7 +177,9 @@ const SavePopYouTube = (() => {
   // extensions and frames cannot send packets on its native connection.
   async function playback(source, plan, signal) {
     const marker = crypto.randomUUID();
-    const page = origin + "/watch?v=" + plan.id + "#savepop-" + marker;
+    // Explicitly request the first segment. Without a positive timestamp the
+    // signed-in player may restore a point halfway through the video.
+    const page = origin + "/watch?v=" + plan.id + "&t=1s#savepop-" + marker;
     let tabId, channel, sequence = 0, stopped = false, end;
     let last = Date.now(), seconds = 0;
     const completion = new Promise(resolve => { end = resolve; });
