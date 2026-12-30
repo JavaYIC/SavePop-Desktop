@@ -12,6 +12,7 @@ namespace SavePop.Protocol;
 public sealed record EdgeVideoQuery(string Id, bool Audio, int Height, int Key)
 {
     public bool IsValid => Key > 0 && Height is >= 0 and <= 16384 && ValidId(Id);
+    public bool AcceptsPlayback => true;
     public static bool ValidId(string? value) => value is { Length: 11 } &&
         value.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');
 }
@@ -20,6 +21,12 @@ public static class EdgeVideoPipe
 {
     public const string Name = "SavePop.YouTube.Edge.v1";
     public const string Extension = "chrome-extension://dkheknmnbadjddadgcifpbpdplkcpcbi/";
+    // Only the verified player connection accepts larger, sequential media packets.
+    private const int MaxPacket = 256 * 1024;
+    public static ValueTask<byte[]?> ReadPacketAsync(Stream stream, CancellationToken token) =>
+        BridgeFrames.ReadFrameAsync(stream, MaxPacket, token);
+    public static ValueTask WritePacketAsync(Stream stream, byte[] packet, CancellationToken token) =>
+        BridgeFrames.WriteFrameAsync(stream, packet, MaxPacket, token);
 
     // CurrentUserOnly alone would let any app running as the user read the
     // video links. Verify the peer executable, including when installed via a junction.

@@ -50,6 +50,13 @@
     </label>
     <p id="youtubeHint">仅在下载 YouTube 时使用当前账号，含桌面粘贴和重试。不会导出 Cookie，随时可关闭。</p>
     <p id="youtubeState" role="status"></p>
+    <details id="youtubeCheck" hidden>
+      <summary>检查视频可用性</summary>
+      <label for="youtubeUrl">YouTube 视频链接</label>
+      <input type="url" id="youtubeUrl" autocomplete="off" spellcheck="false" />
+      <button type="button" id="checkVideo">只检查，不下载</button>
+      <p id="youtubeResult" role="status"></p>
+    </details>
   </section>
   <section id="capture" hidden>
     <label for="allowDownloads">
@@ -68,6 +75,7 @@
   </footer>
   <script src="media-target.js"></script>
   <script src="post-page.js"></script>
+  <script src="youtube-edge.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -112,3 +112,55 @@ test("revoking Edge access aborts a pending page read and invalidates its result
   assert.ok(view.calls[0].opts.signal.aborted);
   assert.equal(view.messages.length, 1);
 });
+
+test("SABR requires a matching logged-in player and a playback-aware desktop", () => {
+  const formats = [tracks[0], { ...tracks[1], url: null, quality: "hd2160" }, { ...tracks[2], url: null, quality: "hd1080" }];
+  const stream = { serverAbrStreamingUrl: "not-for-the-desktop", adaptiveFormats: formats };
+  const body = page({ streamingData: stream });
+  const request = { ...task, acceptsPlayback: true };
+  assert.equal(select(body, task).state, "unavailable");
+  const plan = select(body, request);
+  assert.equal(plan.state, "player");
+  assert.equal(plan.height, 2160);
+  assert.equal(select(body, { ...request, height: 1080 }).height, 1080);
+  assert.ok(!JSON.stringify(plan).includes("not-for-the-desktop"));
+  assert.equal(select(page({ streamingData: { ...stream, adaptiveFormats: [
+    { ...formats[1], drmFamilies: ["protected"] }] } }), request).state, "unavailable");
+});
+
+test("normal YouTube tabs do not install player listeners or open a stream", async () => {
+  for (const file of ["youtube-player.js", "youtube-stream.js"]) {
+    const content = await load(file);
+    for (const hash of ["", "#t=20", "#savepop-invalid"])
+      vm.runInNewContext(content, { location: { hash } });
+  }
+});
+
+test("a private playback tab only forwards media after matching the job; encryption stops the capture", async () => {
+  const events = {}, frames = [], marker = "12345678-1234-1234-1234-123456789012";
+  class SourceBuffer { appendBuffer() { return true; } }
+  class MediaSource { addSourceBuffer() { return new SourceBuffer(); } }
+  const original = SourceBuffer.prototype.appendBuffer;
+  const location = new URL(root + "/watch?v=" + task.id + "#savepop-" + marker);
+  const window = { addEventListener: (k, fn) => { events[k] = fn; }, removeEventListener: k => { delete events[k]; } };
+  const port = { postMessage: m => frames.push(m), close() {} };
+  const doc = { ...window, getElementById: () => null };
+  vm.runInNewContext(await load("youtube-player.js"), {
+    MediaSource, SourceBuffer, URL, location, document: doc, window, self: window, top: window,
+    setInterval: () => 1, clearInterval() {}
+  });
+  const enter = { source: window, origin: root, data: { plan: task, savePopPlayer: marker }, ports: [port] };
+  events.message({ ...enter, origin: "https://example.invalid" });
+  assert.equal(SourceBuffer.prototype.appendBuffer, original);
+  events.message(enter);
+  const buf = new MediaSource().addSourceBuffer("video/mp4");
+  const sample = new Uint8Array([1, 2, 3, 4, 5]).subarray(1,4);
+  assert.equal(buf.appendBuffer(sample), true);
+  assert.equal(frames[0].kind, "video");
+  assert.deepEqual([...new Uint8Array(frames[0].bytes)], [2,3,4]);
+  events.encrypted();
+  assert.equal(frames[1].kind, "protected");
+  assert.equal(SourceBuffer.prototype.appendBuffer, original);
+  buf.appendBuffer(sample);
+  assert.equal(frames.length, 2);
+});

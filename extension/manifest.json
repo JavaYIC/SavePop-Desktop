@@ -28,6 +28,17 @@
       "js": ["media-target.js", "floating.js", "post-page.js", "file-handoff.js"],
       "run_at": "document_idle",
       "all_frames": true
+    },
+    {
+      "matches": ["https://www.youtube.com/watch*"],
+      "js": ["youtube-player.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://www.youtube.com/watch*"],
+      "js": ["youtube-stream.js"],
+      "run_at": "document_start"
     }
   ],
   "web_accessible_resources": [

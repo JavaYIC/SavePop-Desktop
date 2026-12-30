@@ -58,9 +58,11 @@ public static class BridgeFrames
         return source.AbsoluteUri.Length <= MaxSourceLength ? source : null;
     }
 
-    public static async ValueTask<byte[]?> ReadAsync(
+    public static ValueTask<byte[]?> ReadAsync(
         Stream stream,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) => ReadFrameAsync(stream, MaxMessageBytes, cancellationToken);
+
+    internal static async ValueTask<byte[]?> ReadFrameAsync(Stream stream, int limit, CancellationToken cancellationToken)
     {
         var header = new byte[sizeof(int)];
         int received = await stream.ReadAtLeastAsync(header, header.Length, false, cancellationToken);
@@ -75,18 +77,20 @@ public static class BridgeFrames
         }
 
         int length = BinaryPrimitives.ReadInt32LittleEndian(header);
-        CheckLength(length);
+        CheckLength(length, limit);
         var message = new byte[length];
         await stream.ReadExactlyAsync(message, cancellationToken);
         return message;
     }
 
-    public static async ValueTask WriteAsync(
+    public static ValueTask WriteAsync(
         Stream stream,
         ReadOnlyMemory<byte> payload,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) => WriteFrameAsync(stream, payload, MaxMessageBytes, cancellationToken);
+
+    internal static async ValueTask WriteFrameAsync(Stream stream, ReadOnlyMemory<byte> payload, int limit, CancellationToken cancellationToken)
     {
-        CheckLength(payload.Length);
+        CheckLength(payload.Length, limit);
         var header = new byte[sizeof(int)];
         BinaryPrimitives.WriteInt32LittleEndian(header, payload.Length);
         await stream.WriteAsync(header, cancellationToken);
@@ -94,9 +98,9 @@ public static class BridgeFrames
         await stream.FlushAsync(cancellationToken);
     }
 
-    private static void CheckLength(int length)
+    private static void CheckLength(int length, int limit)
     {
-        if (length < 1 || length > MaxMessageBytes)
+        if (length < 1 || length > limit)
         {
             throw new InvalidDataException("Message size is out of range.");
         }

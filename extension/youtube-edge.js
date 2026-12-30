@@ -71,6 +71,9 @@ const SavePopYouTube = (() => {
         seconds <= 0 || seconds > 604800) return { state: "unavailable" };
     const formats = [data.adaptiveFormats, data.formats].flatMap(a => Array.isArray(a) ? a.slice(0, 256) : []);
     const tracks = formats.map(track).filter(Boolean);
+    const title = typeof detail.title === "string" && !/https?:\/\//i.test(detail.title)
+      ? detail.title.replace(/[\u0000-\u001f]/g, " ").trim().slice(0, 200) : "";
+    const name = title || "YouTube " + task.id;
     const audio = tracks.filter(t => t.video === "none" && t.url && (task.audio || t.ext === "m4a"))
       .sort((a,b) => b.bitrate - a.bitrate)[0];
     const videos = tracks.filter(t => t.video !== "none" && (!task.height || t.height <= task.height))
@@ -80,16 +83,23 @@ const SavePopYouTube = (() => {
     if (task.audio && audio) chosen = [audio];
     else {
       // Never silently substitute a lower-quality preview for a protected stream.
-      if (!video || video.height !== videos[0].height || video.fps !== videos[0].fps)
+      if (!video || video.height !== videos[0].height || video.fps !== videos[0].fps) {
+        if (task.acceptsPlayback && data.serverAbrStreamingUrl && !detail.isPrivate && !detail.isLive &&
+            !formats.some(f => f?.drmFamilies?.length || f?.drmTrackType)) {
+          const top = formats.filter(f => f?.width > 0 && f.height > 0 && (!task.height || f.height <= task.height) &&
+            /^video\/(mp4|webm)\b/.test(f.mimeType) && /^(hd\d+|tiny|small|large|medium|highres)$/.test(f.quality))
+            .sort((a, b) => b.height - a.height || b.fps - a.fps)[0];
+          if (top) return { state: "player", title: name, seconds, width: top.width, height: top.height,
+            fps: top.fps || 0, quality: top.quality };
+        }
         return { state: "unavailable" };
+      }
       chosen = video.audio !== "none" ? [video] : [video, audio];
     }
-    const title = typeof detail.title === "string" && !/https?:\/\//i.test(detail.title)
-      ? detail.title.replace(/[\u0000-\u001f]/g, " ").trim().slice(0, 200) : "";
-    return { state: "signedIn", seconds, title: title || "YouTube " + task.id, tracks: chosen };
+    return { state: "signedIn", seconds, title: name, tracks: chosen };
   }
 
-  async function readPage(task, signal) {
+  async function readPage(task, signal, inspect = false) {
     const response = await fetch(origin + "/watch?v=" + task.id, {
       method: "GET", credentials: "include", cache: "no-store", redirect: "error",
       referrerPolicy: "no-referrer", signal
@@ -108,7 +118,20 @@ const SavePopYouTube = (() => {
         if (bytes > 8 * 1024 * 1024) return { state: "unavailable" };
         html += decoder.decode(value, { stream: true });
       }
-      return select(html + decoder.decode(), task);
+      html += decoder.decode();
+      const result = select(html, task);
+      if (!inspect) return result;
+      const player = playerFrom(html);
+      if (player?.videoDetails?.videoId !== task.id || player.playabilityStatus?.status !== "OK")
+        return { state: result.state };
+      const data = player.streamingData;
+      const all = [data?.adaptiveFormats, data?.formats].flatMap(a => Array.isArray(a) ? a.slice(0, 256) : []);
+      const direct = all.map(track).filter(t => t?.url);
+      return { state: result.state, seconds: Number(player.videoDetails.lengthSeconds),
+        height: Math.max(0, ...all.map(t => Number(t?.height) || 0)),
+        formats: all.length, video: direct.filter(f => f.video !== "none").length,
+        audio: direct.filter(f => f.audio !== "none").length,
+        adaptive: Boolean(data?.serverAbrStreamingUrl), playlist: Boolean(data?.hlsManifestUrl) };
     } finally { await reader.cancel().catch(() => {}); }
   }
 
@@ -139,11 +162,88 @@ const SavePopYouTube = (() => {
       if (new TextEncoder().encode(JSON.stringify(reply)).length > 16384)
         reply = { key: task.key, id: task.id, state: "unavailable" };
       source.postMessage(reply);
+      clearTimeout(timer);
       await report(reply.state);
+      if (reply.state === "player" && source === port && !controller.signal.aborted)
+        await playback(source, reply, controller.signal);
     } finally {
       clearTimeout(timer);
       if (active === controller) active = null;
       requests--;
+    }
+  }
+
+  // A fresh, muted tab belongs to exactly one task. Ordinary tabs, other
+  // extensions and frames cannot send packets on its native connection.
+  async function playback(source, plan, signal) {
+    const marker = crypto.randomUUID();
+    const page = origin + "/watch?v=" + plan.id + "#savepop-" + marker;
+    let tabId, channel, sequence = 0, stopped = false, end;
+    let last = Date.now(), seconds = 0;
+    const completion = new Promise(resolve => { end = resolve; });
+    function send(fields) {
+      if (source === port && !signal.aborted)
+        source.postMessage({ key: plan.key, seq: sequence++, ...fields });
+    }
+    function finish(kind) {
+      if (stopped) return;
+      stopped = true;
+      try { send({ kind, seconds, end: true }); }
+      finally { end(kind); }
+    }
+    function receive(message) {
+      if (stopped) return;
+      last = Date.now();
+      const kind = message?.kind;
+      if (kind === "video" || kind === "audio") {
+        if (typeof message.data !== "string" || message.data.length > 245760) return finish("invalid");
+        send({ kind, data: message.data });
+        return;
+      }
+      if (kind === "progress" || kind === "done") {
+        if (!Number.isFinite(message.seconds) || message.seconds < 0 || message.seconds > plan.seconds + 2)
+          return finish("invalid");
+        seconds = message.seconds;
+        if (kind === "done") finish(kind);
+      } else finish(["protected", "verify", "quality", "unsupported", "stalled"].includes(kind) ? kind : "invalid");
+    }
+    function accept(client) {
+      const sender = client.sender;
+      if (stopped || channel || !Number.isInteger(tabId) || sender?.id !== chrome.runtime.id ||
+          sender.tab?.id !== tabId || sender.frameId !== 0 || sender.tab.incognito ||
+          client.name !== "savepop-player:" + marker || sender.url?.split("#")[0] !== page.split("#")[0]) return;
+      channel = client;
+      client.onMessage.addListener(receive);
+      client.onDisconnect.addListener(() => { void chrome.runtime.lastError; finish("closed"); });
+      client.postMessage({ id: plan.id, seconds: plan.seconds, height: plan.height, quality: plan.quality });
+    }
+    function stop() { finish("closed"); }
+    signal.addEventListener("abort", stop, { once: true });
+    chrome.runtime.onConnect.addListener(accept);
+    const heartbeat = setInterval(() => {
+      if (stopped) return;
+      if (Date.now() - last > 35000) finish("stalled");
+      else send({ kind: "progress", seconds });
+    }, 2500);
+    try {
+      const win = await chrome.windows.create({ type: "popup", focused: false, url: "about:blank",
+        width: 1056, height: 672 });
+      tabId = win.tabs?.[0]?.id;
+      if (!Number.isInteger(tabId) || stopped || !await enabled()) throw new Error();
+      await chrome.tabs.update(tabId, { muted: true });
+      await chrome.tabs.update(tabId, { url: page });
+      const result = await completion;
+      if (source === port && !signal.aborted) await report(result === "done" ? "played" : "incomplete");
+    } catch { finish("closed"); }
+    finally {
+      clearInterval(heartbeat);
+      signal.removeEventListener("abort", stop);
+      chrome.runtime.onConnect.removeListener(accept);
+      channel?.disconnect();
+      if (Number.isInteger(tabId)) {
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        if (tab?.url === page && !tab.pendingUrl) await chrome.tabs.remove(tabId).catch(() => {});
+      }
     }
   }
 
@@ -204,8 +304,12 @@ const SavePopYouTube = (() => {
     chrome.alarms.onAlarm.addListener(item => { if (item.name === alarm) refresh(); });
     refresh();
   }
-  return { start, select, playerFrom, mediaUrl };
+  async function inspect(id) {
+    if (typeof id !== "string" || !code.test(id) || !await enabled()) return { state: "disabled" };
+    return readPage({ id, audio: false, height: 0 }, AbortSignal.timeout(25000), true);
+  }
+  return { start, select, playerFrom, mediaUrl, inspect };
 })();
 
-if (chrome.runtime?.connectNative && chrome.permissions?.onRemoved && chrome.storage?.session)
+if (typeof document === "undefined" && chrome.runtime?.connectNative && chrome.permissions?.onRemoved && chrome.storage?.session)
   SavePopYouTube.start();

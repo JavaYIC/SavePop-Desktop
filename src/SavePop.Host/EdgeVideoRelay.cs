@@ -38,9 +38,25 @@ internal static class EdgeVideoRelay
                 await BridgeFrames.WriteAsync(output, JsonSerializer.SerializeToUtf8Bytes(task, Json), timeout.Token);
                 var response = await incoming.WaitAsync(timeout.Token);
                 if (response is null) return 0;
+                await BridgeFrames.WriteAsync(pipe, response, timeout.Token);
+                using var answer = JsonDocument.Parse(response);
+                if (answer.RootElement.TryGetProperty("state", out var state) && state.ValueEquals("player"))
+                {
+                    while (true)
+                    {
+                        timeout.CancelAfter(TimeSpan.FromSeconds(45));
+                        var read = Task.Run(async () => await EdgeVideoPipe.ReadPacketAsync(input, timeout.Token));
+                        var packet = await read.WaitAsync(timeout.Token);
+                        if (packet is null) return 0;
+                        using var json = JsonDocument.Parse(packet);
+                        if (!json.RootElement.TryGetProperty("key", out var key) || !key.TryGetInt32(out int value) ||
+                            value != task.Key) return 0;
+                        await EdgeVideoPipe.WritePacketAsync(pipe, packet, timeout.Token);
+                        if (json.RootElement.TryGetProperty("end", out var end) && end.ValueKind == JsonValueKind.True) break;
+                    }
+                }
                 pending = false;
                 incoming = ReadBrowser();
-                await BridgeFrames.WriteAsync(pipe, response, timeout.Token);
             }
             catch (Exception error) when (error is IOException or JsonException or OperationCanceledException
                 or InvalidDataException)

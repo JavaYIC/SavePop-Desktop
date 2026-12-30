@@ -92,6 +92,12 @@ button[hidden] { display: none; }
 #captureHint, #youtubeHint { margin: 4px 0 0; font-size: 12px; color: #60646c; overflow-wrap: anywhere; }
 #captureActivity:not(:empty), #youtubeState:not(:empty) { margin: 5px 0 0; color: #245bc5; font-size: 12px; }
 #siteHost { display: block; color: #60646c; font-size: 12px; font-weight: 400; overflow-wrap: anywhere; }
+#youtubeCheck { margin-top: 6px; font-size: 12px; color: #60646c; }
+#youtubeCheck summary { color: #245bc5; cursor: pointer; }
+#youtubeCheck label { margin-top: 8px; }
+#youtubeUrl { box-sizing: border-box; width: 100%; margin: 4px 0 8px; border: 1px solid #cdced6; border-radius: 6px; padding: 6px; }
+#checkVideo { min-height: 30px; background: #f0f0f3; color: #1c2024; }
+#youtubeResult { margin: 6px 0 0; }
 #siteError:not(:empty) { margin-top: 6px; color: #ce2c31; }
 input[role="switch"] {
   appearance: none;

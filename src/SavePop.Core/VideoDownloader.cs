@@ -365,9 +365,12 @@ internal sealed class VideoDownloader(string toolsDirectory, PostNetwork? postNe
             if (session is null)
             {
                 var lookup = await youTubeStarts.StartAsync(
-                    () => EdgeYouTube.TryResolveAsync(source, maximumHeight, audioOnly, updateProgress, cancellationToken),
+                    () => EdgeYouTube.TryResolveAsync(source, maximumHeight, audioOnly,
+                        new EdgePlayback(work, ffmpeg, FindTool("ffprobe.exe"), updateTitle, updateProgress),
+                        updateProgress, cancellationToken),
                     updateProgress, cancellationToken).ConfigureAwait(false);
                 browser = lookup.Result;
+                if (browser?.PlayerFile is { } ready) return ready;
                 if (lookup.Queried && browser is null)
                     await youTubeStarts.WaitAsync(updateProgress, cancellationToken).ConfigureAwait(false);
             }

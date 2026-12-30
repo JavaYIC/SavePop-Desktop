@@ -34,6 +34,7 @@ try
     using var process = Process.Start(setup) ?? throw new Exception("Could not start FFmpeg.");
     await process.WaitForExitAsync();
     Check(process.ExitCode == 0, "FFmpeg generated the two local fixtures");
+    await EdgePlaybackChecks.RunAsync(sandbox.FullName, ffmpeg, Check);
     var video = File.ReadAllBytes(Path.Combine(sandbox.FullName, "video.mp4"));
     var audio = File.ReadAllBytes(Path.Combine(sandbox.FullName, "audio.mp4"));
     var withSound = await AudioChecks.Run(sandbox.FullName, ffmpeg, Check);

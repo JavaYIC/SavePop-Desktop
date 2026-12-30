@@ -24,7 +24,8 @@ internal static partial class DesktopChecks
         var data = JsonNode.Parse(File.ReadAllText(manifest))!;
         var next = File.ReadAllText(script);
         Check(ready && data["version"]!.GetValue<string>() == expected &&
-            Directory.GetFiles(edge, "*", SearchOption.AllDirectories).Length == 16 &&
+            Directory.GetFiles(edge, "*", SearchOption.AllDirectories).Length == 18 &&
+            File.Exists(Path.Combine(edge, "youtube-player.js")) && File.Exists(Path.Combine(edge, "youtube-stream.js")) &&
             File.Exists(Path.Combine(edge, "file-handoff.js")) &&
             File.Exists(Path.Combine(edge, "youtube-edge.js")) &&
             data["optional_host_permissions"]!.AsArray().Single()!.GetValue<string>() == "https://www.youtube.com/*" &&

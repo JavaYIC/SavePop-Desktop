@@ -337,8 +337,12 @@ async function setupYouTubePermission() {
   if (!toggle || !chrome.permissions || !chrome.storage?.session || chrome.extension?.inIncognitoContext) return;
   const permission = { origins: ["https://www.youtube.com/*"] };
   const state = document.getElementById("youtubeState");
+  const diagnostics = document.getElementById("youtubeCheck");
   const messages = {
     connected: "已连接。下载时检查当前登录状态。",
+    player: "已登录。正在通过专用静音播放窗口接收分段，请勿关闭该窗口。",
+    played: "上次已通过 Edge 播放器接收分段，文件校验结果请查看桌面端。",
+    incomplete: "上次播放中断，未保存不完整的文件。",
     signedIn: "上次请求已使用 Edge 登录状态。",
     signedOut: "请在这个 Edge 窗口登录 YouTube 后重试。",
     verify: "YouTube 要求验证，请先打开原视频。",
@@ -354,8 +358,35 @@ async function setupYouTubePermission() {
       await chrome.permissions.contains(permission);
     const status = (await chrome.storage.session.get("youtubeEdgeState")).youtubeEdgeState;
     state.textContent = toggle.checked ? messages[status] || "正在连接桌面桥接…" : "";
+    if (diagnostics) diagnostics.hidden = !toggle.checked;
   }
   await refresh();
+  if (diagnostics) {
+    const input = document.getElementById("youtubeUrl");
+    const result = document.getElementById("youtubeResult");
+    const check = document.getElementById("checkVideo");
+    diagnostics.addEventListener("toggle", () => {
+      const current = SavePopMedia.videoPage(tab?.url);
+      if (!input.value && current?.startsWith("https://www.youtube.com/watch?v=")) input.value = current;
+    });
+    check.addEventListener("click", async event => {
+      if (!event.isTrusted || check.disabled || !toggle.checked) return;
+      const id = /^https:\/\/www\.youtube\.com\/watch\?v=([\w-]{11})$/.exec(SavePopMedia.videoPage(input.value))?.[1];
+      if (!id) { result.textContent = "请输入单条 YouTube 视频链接。"; return; }
+      check.disabled = true;
+      result.textContent = "正在检查播放信息…";
+      try {
+        const info = await SavePopYouTube.inspect(id);
+        const status = info.state === "signedIn" ? "已登录，可直接下载。" :
+          info.state === "unavailable" && info.seconds ? "已登录，需要使用播放器。" : messages[info.state];
+        result.textContent = (status || "请检查登录状态。") + (info.seconds ?
+          " 时长 " + info.seconds + " 秒，最高 " + info.height + "p，共 " + info.formats +
+          " 条格式，视频直链 " + info.video + "，音频直链 " + info.audio +
+          (info.adaptive ? "，动态分段" : "") + (info.playlist ? "，HLS" : "") + "。" : "");
+      } catch { result.textContent = messages.network; }
+      finally { check.disabled = false; }
+    });
+  }
   document.getElementById("youtube").hidden = false;
   toggle.disabled = false;
   chrome.storage.onChanged.addListener(changes => {

@@ -10,7 +10,7 @@ internal static class EdgeYouTube
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    internal sealed record Media(byte[] Input, int Width, int Height, double Duration);
+    internal sealed record Media(byte[] Input, int Width, int Height, double Duration, string? PlayerFile = null);
 
     private sealed record Reply(string Id, int Key, string State, string? Title, double Seconds, Track[]? Tracks);
     private sealed record Track(int Itag, string Url, string Ext, int Width, int Height, int Fps,
@@ -114,7 +114,7 @@ internal static class EdgeYouTube
     }
 
     internal static async Task<(bool Queried, Media? Result)> TryResolveAsync(Uri source, int? height, bool audio,
-        Action<DownloadProgress> progress, CancellationToken token)
+        EdgePlayback playback, Action<DownloadProgress> progress, CancellationToken token)
     {
         if (DownloadQueue.YouTubeId(source) is not { } id) return (false, null);
         try
@@ -130,6 +130,9 @@ internal static class EdgeYouTube
                 .ConfigureAwait(false);
             var frame = await BridgeFrames.ReadAsync(pipe, timeout.Token).ConfigureAwait(false);
             if (frame is null) throw new EndOfStreamException();
+            using var reply = JsonDocument.Parse(frame);
+            if (reply.RootElement.TryGetProperty("state", out var state) && state.ValueEquals("player"))
+                return (true, await playback.ReceiveAsync(pipe, query, frame, token).ConfigureAwait(false));
             var media = Parse(query, frame);
             progress(new(DownloadStatus.Preparing, Detail: media is null ?
                 "网页未提供完整音视频轨，正在尝试公开链接" : "已通过 Edge 确认 YouTube 登录状态"));

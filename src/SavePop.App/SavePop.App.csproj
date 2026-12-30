@@ -21,6 +21,8 @@
     <EmbeddedResource Include="../../extension/background.js" LogicalName="SavePop.Edge/background.js" />
     <EmbeddedResource Include="../../extension/file-handoff.js" LogicalName="SavePop.Edge/file-handoff.js" />
     <EmbeddedResource Include="../../extension/youtube-edge.js" LogicalName="SavePop.Edge/youtube-edge.js" />
+    <EmbeddedResource Include="../../extension/youtube-player.js" LogicalName="SavePop.Edge/youtube-player.js" />
+    <EmbeddedResource Include="../../extension/youtube-stream.js" LogicalName="SavePop.Edge/youtube-stream.js" />
     <EmbeddedResource Include="../../extension/media-target.js" LogicalName="SavePop.Edge/media-target.js" />
     <EmbeddedResource Include="../../extension/post-page.js" LogicalName="SavePop.Edge/post-page.js" />
     <EmbeddedResource Include="../../extension/floating.css" LogicalName="SavePop.Edge/floating.css" />
