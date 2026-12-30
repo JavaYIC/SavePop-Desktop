@@ -57,8 +57,11 @@ test("a different video, unverifiable session, blocked playback and missing top 
     "https://x.googlevideo.com/redirect?file", url+"4#bad", "file:///tmp/test.mp4"]) assert.equal(mediaUrl(link), null);
 });
 
-function bridge() {
-  const listener = () => ({ addListener(fn) { this.emit = fn; } });
+function bridge(player = null) {
+  const listener = () => ({
+    addListener(fn) { this.emit = fn; },
+    removeListener(fn) { if (this.emit === fn) delete this.emit; }
+  });
   const changed = listener(), removed = listener(), messages = [], calls = [];
   const channel = { onMessage: listener(), onDisconnect: listener(), postMessage(msg) { messages.push(msg); },
     disconnect() { this.closed = true; } };
@@ -67,17 +70,40 @@ function bridge() {
   const chrome = {
     storage: { onChanged: changed, local: { get: async () => ({ youtubeEdgeEnabled: view.enabled }),
       remove: async () => { view.enabled = false; } }, session: { set: async data => { view.state = data; }, remove: async () => {} } },
-    runtime: { onStartup: listener(), onInstalled: listener(), connectNative: () => channel },
+    runtime: { id: "test-extension", onStartup: listener(), onInstalled: listener(), connectNative: () => channel,
+      onConnect: listener() },
     permissions: { contains: async () => view.allowed, onRemoved: removed },
     alarms: { onAlarm: listener(), clear: async () => {}, create: async name => view.alarms.push(name) }
   };
   const fetch = async (address, opts) => {
     calls.push({ address, opts });
     if (view.hold) await new Promise(resolve => opts.signal.addEventListener("abort", resolve));
-    return new Response(page(), { headers: { "content-type": "text/html" } });
+    return new Response(page(player?.body), { headers: { "content-type": "text/html" } });
   };
+  if (player) {
+    chrome.windows = { create: async options => {
+      player.popup = options;
+      return { tabs: [{ id: 25 }] };
+    } };
+    chrome.tabs = {
+      update: async (id, data) => { assert.equal(id, 25); Object.assign(player.tab, data); },
+      get: async () => player.tab,
+      remove: async id => { player.closed.push(id); }
+    };
+    player.connect = (sender = {}, name = "savepop-player:" + player.marker) => {
+      const client = {
+        name, sender: { id: chrome.runtime.id, tab: player.tab, frameId: 0, url: player.tab.url, ...sender },
+        onMessage: listener(), onDisconnect: listener(), postMessage(plan) { this.plan = plan; },
+        disconnect() { this.closed = true; }
+      };
+      chrome.runtime.onConnect.emit?.(client);
+      return client;
+    };
+  }
   const schedule = (fn, ms) => ms <= 1000 ? view.shortTimers.push(fn) : setTimeout(fn, ms);
   vm.runInNewContext(script, { chrome, fetch, URL, TextDecoder, TextEncoder, AbortController,
+    crypto: { randomUUID: () => player.marker },
+    setInterval: fn => { player.heartbeat = fn; return 1; }, clearInterval: () => { delete player.heartbeat; },
     setTimeout: schedule, clearTimeout, requests: 0 });
   return view;
 }
@@ -164,6 +190,77 @@ test("SABR requires a matching logged-in player and a playback-aware desktop", (
   assert.ok(!JSON.stringify(plan).includes("not-for-the-desktop"));
   assert.equal(select(page({ streamingData: { ...stream, adaptiveFormats: [
     { ...formats[1], drmFamilies: ["protected"] }] } }), request).state, "unavailable");
+});
+
+async function openPlayback() {
+  const player = { marker: "12345678-1234-1234-1234-123456789012", tab: { id: 25 }, closed: [],
+    body: { streamingData: { serverAbrStreamingUrl: "not-for-the-desktop",
+      adaptiveFormats: [tracks[0], { ...tracks[1], url: null, quality: "hd2160" }] } } };
+  const view = bridge(player);
+  view.allowed = view.enabled = true;
+  view.changed.emit({ youtubeEdgeEnabled: {} }, "local");
+  await setImmediate();
+  view.channel.onMessage.emit({ ...task, acceptsPlayback: true });
+  await setImmediate();
+  assert.equal(view.messages[1].state, "player");
+  assert.equal(player.popup.focused, false);
+  assert.equal(player.tab.muted, true);
+  assert.equal(player.tab.url, root + "/watch?v=" + task.id + "&t=1s#savepop-" + player.marker);
+  return { view, player };
+}
+
+test("only the exact top-level tab can stream, and one job has one ordered terminal frame", async () => {
+  const { view, player } = await openPlayback();
+  for (const sender of [{ id: "other" }, { frameId: 1 }, { tab: { id: 26 } },
+    { tab: { id: 25, incognito: true } }, { url: root + "/watch?v=another" }])
+    assert.equal(player.connect(sender).plan, undefined);
+  assert.equal(player.connect({}, "savepop-player:other").plan, undefined);
+  const client = player.connect();
+  assert.equal(client.plan.height, 2160);
+  assert.equal(player.connect().plan, undefined);
+  client.onMessage.emit({ kind: "video", data: "AA==" });
+  client.onMessage.emit({ kind: "audio", data: "AQ==" });
+  client.onMessage.emit({ kind: "progress", seconds: 20 });
+  player.heartbeat();
+  client.onMessage.emit({ kind: "done", seconds: 23 });
+  client.onDisconnect.emit();
+  await setImmediate();
+  assert.deepEqual(view.messages.slice(2).map(m => [m.kind, m.seq, m.key, !!m.end]),
+    [["video", 0, 1, false], ["audio", 1, 1, false], ["progress", 2, 1, false], ["done", 3, 1, true]]);
+  assert.deepEqual(player.closed, [25]);
+  assert.equal(view.state.youtubeEdgeState, "played");
+  assert.equal(player.heartbeat, undefined);
+  assert.ok(client.closed);
+});
+
+test("revocation stops forwarding and never closes a playback tab subsequently used for another page", async () => {
+  const { view, player } = await openPlayback();
+  const client = player.connect();
+  player.tab.url = "https://example.invalid/";
+  view.removed.emit({ origins: [root + "/*"] });
+  await setImmediate();
+  client.onMessage.emit({ kind: "audio", data: "AA==" });
+  assert.equal(view.messages.length, 2);
+  assert.equal(view.enabled, false);
+  assert.ok(view.channel.closed && client.closed);
+  assert.equal(player.heartbeat, undefined);
+  assert.deepEqual(player.closed, []);
+});
+
+test("an invalid frame or unexpected playback disconnect cannot report a completed video", async () => {
+  for (const reason of ["closed", "protected", "invalid"]) {
+    const { view, player } = await openPlayback();
+    const client = player.connect();
+    if (reason === "closed") client.onDisconnect.emit();
+    else if (reason === "protected") client.onMessage.emit({ kind: "protected" });
+    else client.onMessage.emit({ kind: "video", data: "a".repeat(245761) });
+    client.onMessage.emit({ kind: "done", seconds: 23 });
+    await setImmediate();
+    assert.equal(view.state.youtubeEdgeState, "incomplete");
+    assert.equal(view.messages.length, 3);
+    assert.equal(view.messages.at(-1).kind, reason);
+    assert.equal(view.messages.at(-1).end, true);
+  }
 });
 
 test("normal YouTube tabs do not install player listeners or open a stream", async () => {
