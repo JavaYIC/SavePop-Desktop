@@ -426,13 +426,15 @@ test("audio requires an explicit valid action, and discovery discloses only the 
 });
 
 async function popupFixture(media, reply = { ok: true }, audioFormats, url = yt, tikTokSound = false, biliVideoOnly = false,
-    storage = siteStorage()) {
+    storage = siteStorage(), permissions) {
   const downloads = [];
   const native = [];
   const button = () => ({ disabled: true, addEventListener(type, fn) { this[type] = fn; }, setAttribute() {}, removeAttribute() {} });
   const choices = ["mp3", "m4a", "original"].map(format => ({ ...button(), dataset: { format }, textContent: format }));
   const elements = {
     media: {}, connection: { dataset: {} },
+    youtube: { hidden: true }, allowYouTube: button(), youtubeState: {},
+    capture: { hidden: true }, allowDownloads: button(), captureHint: {}, captureActivity: {},
     site: { hidden: true }, hideFloating: button(), siteHost: {}, siteError: {},
     download: button(), videoOnly: button(), choose: button(), sound: button(), audio: { hidden: true, querySelectorAll: () => choices }
   };
@@ -442,7 +444,7 @@ async function popupFixture(media, reply = { ok: true }, audioFormats, url = yt,
     document: { getElementById: id => elements[id] },
     SavePopMedia: context.SavePopMedia,
     chrome: {
-      storage, tabs: { query: async () => [tab], get: async () => tab, sendMessage: media },
+      storage, permissions, tabs: { query: async () => [tab], get: async () => tab, sendMessage: media },
       runtime: {
         async sendMessage(request) {
           if (request.action === "ping") return { ok: true, audioFormats, tikTokSound, biliVideoOnly };
@@ -460,6 +462,44 @@ async function popupFixture(media, reply = { ok: true }, audioFormats, url = yt,
   await setImmediate();
   return { ...elements, downloads, choices, native, tab };
 }
+
+test("YouTube switch needs a trusted opt-in, remembers only consent and can be turned off", async () => {
+  const storage = siteStorage();
+  storage.session = { get: async () => ({ youtubeEdgeState: "connected" }) };
+  storage.onChanged = storage.local.onChanged;
+  let permission = false, accepted = false, requests = 0;
+  const permissions = {
+    contains: async p => !!p.origins && permission,
+    async request(p) {
+      requests++;
+      assert.deepEqual([...p.origins], ["https://www.youtube.com/*"]);
+      return permission = accepted;
+    },
+    async remove(p) { assert.ok(p.origins); permission = false; return true; }
+  };
+  const open = () => popupFixture(async () => ({ url: yt }), { ok: true }, [], yt, false, false, storage, permissions);
+  const first = await open();
+  assert.equal(first.youtube.hidden, false);
+  assert.equal(first.allowYouTube.checked, false);
+  first.allowYouTube.checked = true;
+  await first.allowYouTube.change({ isTrusted: false });
+  assert.equal(requests, 0);
+  await first.allowYouTube.change({ isTrusted: true });
+  assert.equal(first.allowYouTube.checked, false);
+  assert.deepEqual(storage.data, {});
+  accepted = first.allowYouTube.checked = true;
+  await first.allowYouTube.change({ isTrusted: true });
+  assert.deepEqual(storage.data, { youtubeEdgeEnabled: true });
+  const second = await open();
+  assert.equal(second.allowYouTube.checked, true);
+  assert.match(second.youtubeState.textContent, /已连接/);
+  assert.equal(requests, 2);
+  second.allowYouTube.checked = false;
+  await second.allowYouTube.change({ isTrusted: true });
+  assert.equal(permission, false);
+  assert.deepEqual(storage.data, {});
+  assert.equal(second.downloads.length, 0);
+});
 
 test("TikTok independent sound uses a clean post URL even without a player", async () => {
   const url = "https://www.tiktok.com/@artist/video/12345";
