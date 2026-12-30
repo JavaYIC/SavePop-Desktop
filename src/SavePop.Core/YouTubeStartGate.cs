@@ -9,7 +9,12 @@ internal sealed class YouTubeStartGate
     private readonly SemaphoreSlim turn = new(1, 1);
     private long? lastStart;
 
-    public async Task WaitAsync(Action<DownloadProgress> report, CancellationToken token)
+    public Task WaitAsync(Action<DownloadProgress> report, CancellationToken token) =>
+        StartAsync(() => Task.FromResult(true), report, token);
+
+    // Hold the turn only until the lookup completes. A slow Edge lookup must
+    // not allow other waiting jobs to use up their spacing behind the pipe.
+    public async Task<T> StartAsync<T>(Func<Task<T>> lookup, Action<DownloadProgress> report, CancellationToken token)
     {
         var waiting = !turn.Wait(0, token);
         if (waiting)
@@ -29,13 +34,13 @@ internal sealed class YouTubeStartGate
             }
             token.ThrowIfCancellationRequested();
             lastStart = Stopwatch.GetTimestamp();
+            if (waiting) report(new(DownloadStatus.Preparing));
+            return await lookup().ConfigureAwait(false);
         }
         finally
         {
             turn.Release();
         }
-        if (waiting) report(new(DownloadStatus.Preparing));
-
         void ReportWait() => report(new(DownloadStatus.Preparing, Detail: "正在等待 YouTube 请求间隔"));
     }
 }

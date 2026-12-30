@@ -9,7 +9,6 @@ namespace SavePop.Core;
 internal static class EdgeYouTube
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private static readonly SemaphoreSlim Serial = new(1, 1);
 
     internal sealed record Media(byte[] Input, int Width, int Height, double Duration);
 
@@ -114,15 +113,14 @@ internal static class EdgeYouTube
         return null;
     }
 
-    internal static async Task<Media?> TryResolveAsync(Uri source, int? height, bool audio,
+    internal static async Task<(bool Queried, Media? Result)> TryResolveAsync(Uri source, int? height, bool audio,
         Action<DownloadProgress> progress, CancellationToken token)
     {
-        if (DownloadQueue.YouTubeId(source) is not { } id) return null;
-        await Serial.WaitAsync(token).ConfigureAwait(false);
+        if (DownloadQueue.YouTubeId(source) is not { } id) return (false, null);
         try
         {
             await using var pipe = await ConnectAsync(token).ConfigureAwait(false);
-            if (pipe is null) return null;
+            if (pipe is null) return (false, null);
             progress(new(DownloadStatus.Preparing, Detail: "正在通过 Edge 获取 YouTube 视频"));
             var query = new EdgeVideoQuery(id, audio, height ?? 0,
                 Random.Shared.Next(1, int.MaxValue));
@@ -135,7 +133,7 @@ internal static class EdgeYouTube
             var media = Parse(query, frame);
             progress(new(DownloadStatus.Preparing, Detail: media is null ?
                 "网页未提供完整音视频轨，正在尝试公开链接" : "已通过 Edge 确认 YouTube 登录状态"));
-            return media;
+            return (true, media);
         }
         catch (Exception e) when (e is IOException or InvalidDataException or JsonException or
             OperationCanceledException or UnauthorizedAccessException)
@@ -143,7 +141,6 @@ internal static class EdgeYouTube
             token.ThrowIfCancellationRequested();
             throw new DownloadException("Edge 连接已中断，请打开 SavePop 扩展检查 YouTube 授权后重试。");
         }
-        finally { Serial.Release(); }
     }
 
     internal static async Task PauseForUpdateAsync()

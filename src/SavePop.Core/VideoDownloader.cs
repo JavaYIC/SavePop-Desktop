@@ -361,11 +361,18 @@ internal sealed class VideoDownloader(string toolsDirectory, PostNetwork? postNe
         EdgeYouTube.Media? browser = null;
         if (attempt is not null || audioAttempt is not null)
         {
-            await youTubeStarts.WaitAsync(updateProgress, cancellationToken).ConfigureAwait(false);
             // A manually selected login file always takes precedence over the Edge session.
             if (session is null)
-                browser = await EdgeYouTube.TryResolveAsync(source, maximumHeight, audioOnly, updateProgress,
-                    cancellationToken).ConfigureAwait(false);
+            {
+                var lookup = await youTubeStarts.StartAsync(
+                    () => EdgeYouTube.TryResolveAsync(source, maximumHeight, audioOnly, updateProgress, cancellationToken),
+                    updateProgress, cancellationToken).ConfigureAwait(false);
+                browser = lookup.Result;
+                if (lookup.Queried && browser is null)
+                    await youTubeStarts.WaitAsync(updateProgress, cancellationToken).ConfigureAwait(false);
+            }
+            else
+                await youTubeStarts.WaitAsync(updateProgress, cancellationToken).ConfigureAwait(false);
         }
         if (browser is not null)
         {

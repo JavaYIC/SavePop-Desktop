@@ -22,6 +22,21 @@ internal static class YouTubeChecks
         await next;
         check(elapsed.Elapsed >= TimeSpan.FromSeconds(5) && updates[^1].Detail is null,
             "next YouTube request starts after the interval and clears the wait message");
+
+        var slowGate = new YouTubeStartGate();
+        var pendingPage = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var page = slowGate.StartAsync(() => pendingPage.Task, _ => { }, timeout.Token);
+        using var waiting = new CancellationTokenSource();
+        bool overlapped = false;
+        var behind = slowGate.StartAsync(() => { overlapped = true; return Task.FromResult(1); }, _ => { }, waiting.Token);
+        await Task.Delay(TimeSpan.FromMilliseconds(5150), timeout.Token);
+        check(!overlapped && !behind.IsCompleted, "a busy Edge pipe does not pre-spend a later job's turn");
+        waiting.Cancel();
+        try { await behind; }
+        catch (OperationCanceledException) when (waiting.IsCancellationRequested) { }
+        pendingPage.SetResult(42);
+        check(await page == 42 && behind.IsCanceled && !overlapped,
+            "canceling behind an Edge lookup does not touch the in-flight request");
     }
 
     public static void Run(string sandbox, Action<bool, string> check)
