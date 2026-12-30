@@ -1153,9 +1153,7 @@ public sealed class DownloadQueue : IAsyncDisposable
             if (PostAddress.Reddit(source) is { IsDirect: false }) return baseUrl;
             if (IsYouTube(source))
             {
-                var id = ReadYouTubeVideoId(source, path);
-                return id is { Length: 11 } && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-')
-                    ? $"https://www.youtube.com/watch?v={id}" : null;
+                return YouTubeId(source) is { } id ? $"https://www.youtube.com/watch?v={id}" : null;
             }
 
             if (source.Host is "bilibili.com" or "www.bilibili.com" or "m.bilibili.com" &&
@@ -1179,6 +1177,15 @@ public sealed class DownloadQueue : IAsyncDisposable
         return source.Query.Length == 0 && path.Length != 0 &&
             (!legacy || DirectMp4Downloader.IsDirectLink(source)) ? baseUrl : null;
     }
+
+    internal static string? YouTubeId(Uri source)
+    {
+        if (!IsYouTube(source) || source.UserInfo.Length != 0 || source.Scheme is not ("https" or "http")) return null;
+        var id = ReadYouTubeVideoId(source, source.AbsolutePath.TrimEnd('/'));
+        return Protocol.EdgeVideoQuery.ValidId(id) ? id : null;
+    }
+
+    public static Task PauseEdgeForUpdateAsync() => EdgeYouTube.PauseForUpdateAsync();
 
     private static string? ReadYouTubeVideoId(Uri source, string path)
     {

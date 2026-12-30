@@ -332,5 +332,61 @@ async function setupFilePermission() {
   });
 }
 
+async function setupYouTubePermission() {
+  const toggle = document.getElementById("allowYouTube");
+  if (!toggle || !chrome.permissions || !chrome.storage?.session || chrome.extension?.inIncognitoContext) return;
+  const permission = { origins: ["https://www.youtube.com/*"] };
+  const state = document.getElementById("youtubeState");
+  const messages = {
+    connected: "已连接。下载时检查当前登录状态。",
+    signedIn: "上次请求已使用 Edge 登录状态。",
+    signedOut: "请在这个 Edge 窗口登录 YouTube 后重试。",
+    verify: "YouTube 要求验证，请先打开原视频。",
+    limited: "请求暂时受限，请稍后再试。",
+    restricted: "当前账号无法播放该视频。",
+    unknown: "未能确认登录状态，请在 Edge 打开原视频。",
+    unavailable: "本次网页没有提供可下载的音视频轨。",
+    offline: "桌面桥接未连接，请检查 SavePop 版本。",
+    network: "暂时无法打开 YouTube 视频页。"
+  };
+  async function refresh() {
+    toggle.checked = (await chrome.storage.local.get("youtubeEdgeEnabled")).youtubeEdgeEnabled === true &&
+      await chrome.permissions.contains(permission);
+    const status = (await chrome.storage.session.get("youtubeEdgeState")).youtubeEdgeState;
+    state.textContent = toggle.checked ? messages[status] || "正在连接桌面桥接…" : "";
+  }
+  await refresh();
+  document.getElementById("youtube").hidden = false;
+  toggle.disabled = false;
+  chrome.storage.onChanged.addListener(changes => {
+    if (changes.youtubeEdgeState || changes.youtubeEdgeEnabled) void refresh().catch(() => {});
+  });
+  toggle.addEventListener("change", async event => {
+    if (!event.isTrusted || toggle.disabled) return;
+    toggle.disabled = true;
+    try {
+      if (toggle.checked) {
+        if (!await chrome.permissions.request(permission)) {
+          toggle.checked = false;
+          state.textContent = "未授权，仍按原方式下载。";
+          return;
+        }
+        await chrome.storage.local.set({ youtubeEdgeEnabled: true });
+      } else {
+        // Stop requests even when Edge cannot remove an overlapping host grant.
+        await chrome.storage.local.remove("youtubeEdgeEnabled");
+        await chrome.permissions.remove(permission);
+      }
+      await refresh();
+    } catch {
+      await refresh().catch(() => {});
+      state.textContent = "更改未完成，请在 Edge 扩展设置中核对权限。";
+    } finally {
+      toggle.disabled = false;
+    }
+  });
+}
+
+setupYouTubePermission().catch(() => { /* The normal downloader remains available. */ });
 setupFilePermission().catch(() => { /* Video features stay available without download permission. */ });
 setup().catch(() => { statusMessage("无法读取视频，请重新打开扩展", "error"); });

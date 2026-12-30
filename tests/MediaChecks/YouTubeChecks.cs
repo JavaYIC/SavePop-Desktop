@@ -26,6 +26,7 @@ internal static class YouTubeChecks
 
     public static void Run(string sandbox, Action<bool, string> check)
     {
+        EdgeYouTubeChecks.Run(check);
         var args = VideoDownloader.GetSelectionArguments(1080, true);
         check(args.Contains("res,fps,proto,vbr,abr") && args.Any(s => s.Contains("height<=1080")),
             "YouTube respects quality cap and ranks resolution and fps before transport");

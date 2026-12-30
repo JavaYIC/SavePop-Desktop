@@ -43,6 +43,14 @@
       <button type="button" data-format="original" title="保留音频编码，不转码" disabled>原始音轨</button>
     </div>
   </section>
+  <section id="youtube" hidden>
+    <label for="allowYouTube">
+      <span>使用 Edge 的 YouTube 登录状态</span>
+      <input id="allowYouTube" type="checkbox" role="switch" disabled aria-describedby="youtubeHint youtubeState" />
+    </label>
+    <p id="youtubeHint">仅在下载 YouTube 时使用当前账号，含桌面粘贴和重试。不会导出 Cookie，随时可关闭。</p>
+    <p id="youtubeState" role="status"></p>
+  </section>
   <section id="capture" hidden>
     <label for="allowDownloads">
       <span>允许接管文件下载</span>

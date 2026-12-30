@@ -15,6 +15,7 @@ let requests = 0;
 // A separate listener handles browser downloads. The page-facing media bridge
 // below never accepts a file URL, download id, or abort command from a page.
 importScripts("file-handoff.js");
+importScripts("youtube-edge.js");
 
 function newerVersion(next, current) {
   const valid = value => typeof value === "string" && /^(0|[1-9]\d{0,4})(\.(0|[1-9]\d{0,4})){1,3}$/.test(value)

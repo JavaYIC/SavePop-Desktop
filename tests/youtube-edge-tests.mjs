@@ -1,0 +1,114 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { setImmediate } from "node:timers/promises";
+import vm from "node:vm";
+
+const load = name => readFile(new URL("../extension/" + name, import.meta.url), "utf8");
+const script = await load("youtube-edge.js");
+const task = { id: "ABCDEFGHIJK", key: 1, height: 0, audio: false };
+const root = "https://www.youtube.com";
+const url = "https://rr1.example.googlevideo.com/videoplayback?itag=";
+const tracks = [
+  { itag: 18, mimeType: 'video/mp4; codecs="avc1, mp4a.40.2"', width: 640, height: 360, url: url + 18 },
+  { itag: 401, mimeType: 'video/mp4; codecs="av01.0.12M.08"', width: 3840, height: 2160, fps: 60, url: url + 401 },
+  { itag: 137, mimeType: 'video/mp4; codecs="avc1"', width: 1920, height: 1080, fps: 30, url: url + 137 },
+  { itag: 140, mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 130000, url: url + 140 },
+  { itag: 251, mimeType: 'audio/webm; codecs="opus"', bitrate: 150000, url: url + 251 }
+];
+function page(overrides = {}) {
+  return "var ytInitialPlayerResponse = " + JSON.stringify({
+    responseContext: { mainAppWebResponseContext: { loggedOut: false }, privateMetadata: "never-send" },
+    videoDetails: { title: 'sample " } ; { ', videoId: task.id, lengthSeconds: "23" },
+    playabilityStatus: { status: "OK" },
+    streamingData: { adaptiveFormats: tracks },
+    ...overrides
+  }) + "; var unrelated = {};";
+}
+const { select, mediaUrl } = vm.runInNewContext(script + "\nSavePopYouTube", { chrome: {}, URL });
+test("Edge session is optional, YouTube-only and does not grant access to cookies", async () => {
+  const manifest = JSON.parse(await load("manifest.json"));
+  assert.deepEqual(manifest.optional_host_permissions, [root + "/*"]);
+  assert.ok(![...manifest.permissions, ...manifest.optional_permissions].includes("cookies"));
+  assert.ok(!manifest.host_permissions);
+  assert.doesNotMatch(script, /document\.cookie|chrome\.cookies|localStorage|runtime\.onMessage/);
+});
+test("Edge selects the best MP4 and default m4a, preserves caps, audio and muxed fallback", () => {
+  const chosen = (options, items = tracks) => Array.from(
+    select(page({ streamingData: { formats: items } }), { ...task, ...options }).tracks, f => f.itag);
+  assert.deepEqual(chosen({}), [401,140]);
+  assert.deepEqual(chosen({ height: 1080 }), [137,140]);
+  assert.deepEqual(chosen({ audio: true }), [251]);
+  assert.deepEqual(chosen({}, [tracks[0]]), [18]);
+  assert.deepEqual(chosen({}, [...tracks, { ...tracks[3], audioTrack: { audioIsDefault: false }, itag: 141, bitrate: 990000 }]), [401,140]);
+  assert.ok(!JSON.stringify(select(page(), task)).includes("never-send"));
+});
+test("a different video, unverifiable session, blocked playback and missing top URL are not accepted", () => {
+  assert.equal(select(page(), { ...task, id: "abcdefghijk" }).state, "unavailable");
+  assert.equal(select(page({ responseContext: {} }), task).state, "unknown");
+  assert.equal(select(page({ responseContext: { mainAppWebResponseContext: { loggedOut: true } } }), task).state, "signedOut");
+  assert.equal(select(page({ playabilityStatus: { status: "LOGIN_REQUIRED" } }), task).state, "verify");
+  assert.equal(select(page({ playabilityStatus: { status: "UNPLAYABLE" } }), task).state, "restricted");
+  const partial = [tracks[0], { ...tracks[1], url: null }, tracks[3]];
+  assert.equal(select(page({ streamingData: { adaptiveFormats: partial } }), task).state, "unavailable");
+  assert.equal(select("var ytInitialPlayerResponse = {oops}", task).state, "unknown");
+  for (const link of ["http://x.googlevideo.com/videoplayback?a=1", "https://x.googlevideo.com.evil.test/videoplayback?a=1",
+    "https://x.googlevideo.com:8000/videoplayback?a=1","https://user@x.googlevideo.com/videoplayback?a=1",
+    "https://x.googlevideo.com/redirect?file", url+"4#bad", "file:///tmp/test.mp4"]) assert.equal(mediaUrl(link), null);
+});
+
+function bridge() {
+  const listener = () => ({ addListener(fn) { this.emit = fn; } });
+  const changed = listener(), removed = listener(), messages = [], calls = [];
+  const channel = { onMessage: listener(), onDisconnect: listener(), postMessage(msg) { messages.push(msg); },
+    disconnect() { this.closed = true; } };
+  const view = { enabled: false, allowed: false, messages, channel, calls, changed, removed };
+  const chrome = {
+    storage: { onChanged: changed, local: { get: async () => ({ youtubeEdgeEnabled: view.enabled }),
+      remove: async () => { view.enabled = false; } }, session: { set: async data => { view.state = data; }, remove: async () => {} } },
+    runtime: { onStartup: listener(), onInstalled: listener(), connectNative: () => channel },
+    permissions: { contains: async () => view.allowed, onRemoved: removed },
+    alarms: { onAlarm: listener(), clear: async () => {}, create: async () => {} }
+  };
+  const fetch = async (address, opts) => {
+    calls.push({ address, opts });
+    if (view.hold) await new Promise(resolve => opts.signal.addEventListener("abort", resolve));
+    return new Response(page(), { headers: { "content-type": "text/html" } });
+  };
+  vm.runInNewContext(script, { chrome, fetch, URL, TextDecoder, TextEncoder, AbortController, setTimeout, clearTimeout, requests: 0 });
+  return view;
+}
+test("no automatic permission or network access, even with pre-existing host permission", async () => {
+  const view = bridge();
+  view.allowed = true;
+  await setImmediate();
+  assert.equal(view.messages.length, 0);
+  view.enabled = true;
+  view.changed.emit({ youtubeEdgeEnabled: {} }, "local");
+  await setImmediate();
+  assert.equal(view.messages[0].action, "youtube-edge");
+  view.channel.onMessage.emit({ ...task, id: "bad_url" });
+  await setImmediate();
+  assert.equal(view.calls.length, 0);
+  view.channel.onMessage.emit({ ...task, url: "https://example.invalid" });
+  await setImmediate();
+  assert.equal(view.calls[0].address, root + "/watch?v=" + task.id);
+  assert.equal(view.calls[0].opts.credentials, "include");
+  assert.equal(view.calls[0].opts.redirect, "error");
+  assert.equal(view.messages[1].state, "signedIn");
+  assert.equal(view.messages[1].key, task.key);
+  assert.deepEqual(Object.keys(view.state), ["youtubeEdgeState"]);
+});
+test("revoking Edge access aborts a pending page read and invalidates its result", async () => {
+  const view = bridge();
+  view.allowed = view.enabled = view.hold = true;
+  view.changed.emit({ youtubeEdgeEnabled: {} }, "local");
+  await setImmediate();
+  view.channel.onMessage.emit(task);
+  await setImmediate();
+  view.removed.emit({ origins: [root + "/*"] });
+  await setImmediate();
+  assert.ok(view.channel.closed && !view.enabled);
+  assert.ok(view.calls[0].opts.signal.aborted);
+  assert.equal(view.messages.length, 1);
+});

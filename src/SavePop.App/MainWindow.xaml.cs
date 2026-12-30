@@ -259,6 +259,7 @@ public partial class MainWindow : Window
             startingUpdater = true;
             try
             {
+                await DownloadQueue.PauseEdgeForUpdateAsync();
                 await Task.Run(() => prepared.Start(Environment.ProcessId));
             }
             catch

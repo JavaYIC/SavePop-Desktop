@@ -13,7 +13,7 @@ internal static class Program
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly string AppPath = Path.Combine(AppContext.BaseDirectory, "SavePop.exe");
 
-    private static async Task<int> Main()
+    private static async Task<int> Main(string[] args)
     {
         using var input = Console.OpenStandardInput();
         using var output = Console.OpenStandardOutput();
@@ -22,10 +22,15 @@ internal static class Program
         {
             // Keep one native connection open while Edge is holding a paused file.
             // Media commands retain their existing one-message lifetime.
+            bool first = true;
             while (true)
             {
                 byte[]? data = await BridgeFrames.ReadAsync(input);
                 if (data is null) return 0;
+                if (first && args.FirstOrDefault() == EdgeVideoPipe.Extension &&
+                    JsonSerializer.Deserialize<BridgeRequest>(data, Json)?.Action == "youtube-edge")
+                    return await EdgeVideoRelay.RunAsync(input, output);
+                first = false;
                 reply = await HandleAsync(data);
                 if (reply.FileState is not ("running" or "renew" or "restore")) break;
                 await BridgeFrames.WriteAsync(output, JsonSerializer.SerializeToUtf8Bytes(reply, Json));

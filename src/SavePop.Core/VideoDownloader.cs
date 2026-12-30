@@ -358,8 +358,26 @@ internal sealed class VideoDownloader(string toolsDirectory, PostNetwork? postNe
             info.ArgumentList.Add("--js-runtimes");
             info.ArgumentList.Add("node:" + node);
         }
-        info.ArgumentList.Add("--");
-        info.ArgumentList.Add(source.AbsoluteUri);
+        EdgeYouTube.Media? browser = null;
+        if (attempt is not null || audioAttempt is not null)
+        {
+            await youTubeStarts.WaitAsync(updateProgress, cancellationToken).ConfigureAwait(false);
+            // A manually selected login file always takes precedence over the Edge session.
+            if (session is null)
+                browser = await EdgeYouTube.TryResolveAsync(source, maximumHeight, audioOnly, updateProgress,
+                    cancellationToken).ConfigureAwait(false);
+        }
+        if (browser is not null)
+        {
+            info.ArgumentList.Add("--no-cache-dir");
+            info.ArgumentList.Add("--load-info-json");
+            info.ArgumentList.Add("-");
+        }
+        else
+        {
+            info.ArgumentList.Add("--");
+            info.ArgumentList.Add(source.AbsoluteUri);
+        }
 
         string? produced = null;
         bool itemChecked = false;
@@ -394,8 +412,6 @@ internal sealed class VideoDownloader(string toolsDirectory, PostNetwork? postNe
             }
         }
 
-        if (attempt is not null || audioAttempt is not null)
-            await youTubeStarts.WaitAsync(updateProgress, cancellationToken).ConfigureAwait(false);
         int exitCode = await RunToolAsync(info, line =>
         {
             if (expectedItem is not null && line.StartsWith(ItemPrefix, StringComparison.Ordinal))
@@ -422,7 +438,7 @@ internal sealed class VideoDownloader(string toolsDirectory, PostNetwork? postNe
             ReportToolProgress(line);
             (attempt ?? audioAttempt)?.ObserveError(line);
             diagnostic = ErrorHint(line, maximumHeight, audioOnly) ?? diagnostic;
-        }, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken, browser?.Input).ConfigureAwait(false);
         if (exitCode != 0 && audioAttempt is not null)
             throw audioAttempt.Failure(diagnostic, session is not null, audioOnly: true);
         if (attempt is not null && (exitCode != 0 || attempt.Progress.IncompleteVideo))
@@ -433,6 +449,14 @@ internal sealed class VideoDownloader(string toolsDirectory, PostNetwork? postNe
 
         if (expectedItem is not null && !itemChecked)
             throw new DownloadException("没有找到所选视频，请重新读取帖子。");
+        if (browser is not null && !audioOnly)
+        {
+            var path = StagedPath(work, produced) ?? throw new DownloadException("未找到 Edge 任务的完整视频。");
+            var probe = FindTool("ffprobe.exe") ?? throw new DownloadException("未找到 FFprobe。");
+            await new Mp4Info(0, browser.Duration, true).VerifyAsync("YouTube",
+                new MediaFile(source, browser.Width, browser.Height), path, work, probe, cancellationToken)
+                .ConfigureAwait(false);
+        }
         return produced;
     }
 
@@ -505,9 +529,10 @@ internal sealed class VideoDownloader(string toolsDirectory, PostNetwork? postNe
     }
 
     internal static async Task<int> RunToolAsync(ProcessStartInfo info, Action<string> stdout,
-        Action<string> stderr, CancellationToken token)
+        Action<string> stderr, CancellationToken token, byte[]? input = null)
     {
         token.ThrowIfCancellationRequested();
+        if (input is not null) info.RedirectStandardInput = true;
         using var process = Process.Start(info) ?? throw new DownloadException("无法启动视频工具。");
         void StopTool()
         {
@@ -532,8 +557,20 @@ internal sealed class VideoDownloader(string toolsDirectory, PostNetwork? postNe
             }
         }
 
+        async Task FeedInputAsync()
+        {
+            if (input is null) return;
+            try
+            {
+                await using var stream = process.StandardInput.BaseStream;
+                await stream.WriteAsync(input, token).ConfigureAwait(false);
+            }
+            catch (IOException) { StopTool(); }
+        }
+
         using var killOnCancel = token.Register(StopTool);
         await Task.WhenAll(process.WaitForExitAsync(),
+            FeedInputAsync(),
             ReadLinesAsync(process.StandardOutput, stdout),
             ReadLinesAsync(process.StandardError, stderr)).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();

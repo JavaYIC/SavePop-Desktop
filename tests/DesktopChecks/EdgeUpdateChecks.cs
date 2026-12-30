@@ -24,8 +24,10 @@ internal static partial class DesktopChecks
         var data = JsonNode.Parse(File.ReadAllText(manifest))!;
         var next = File.ReadAllText(script);
         Check(ready && data["version"]!.GetValue<string>() == expected &&
-            Directory.GetFiles(edge, "*", SearchOption.AllDirectories).Length == 15 &&
+            Directory.GetFiles(edge, "*", SearchOption.AllDirectories).Length == 16 &&
             File.Exists(Path.Combine(edge, "file-handoff.js")) &&
+            File.Exists(Path.Combine(edge, "youtube-edge.js")) &&
+            data["optional_host_permissions"]!.AsArray().Single()!.GetValue<string>() == "https://www.youtube.com/*" &&
             data["optional_permissions"]!.AsArray().Any(p => p!.GetValue<string>() == "downloads") &&
             data["permissions"]!.AsArray().Any(p => p!.GetValue<string>() == "alarms") &&
             next.Contains("chrome.runtime.reload()"), "desktop carries matching reload-capable Edge extension");
