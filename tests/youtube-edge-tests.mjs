@@ -62,20 +62,23 @@ function bridge() {
   const changed = listener(), removed = listener(), messages = [], calls = [];
   const channel = { onMessage: listener(), onDisconnect: listener(), postMessage(msg) { messages.push(msg); },
     disconnect() { this.closed = true; } };
-  const view = { enabled: false, allowed: false, messages, channel, calls, changed, removed };
+  const view = { enabled: false, allowed: false, messages, channel, calls, changed, removed,
+    shortTimers: [], alarms: [] };
   const chrome = {
     storage: { onChanged: changed, local: { get: async () => ({ youtubeEdgeEnabled: view.enabled }),
       remove: async () => { view.enabled = false; } }, session: { set: async data => { view.state = data; }, remove: async () => {} } },
     runtime: { onStartup: listener(), onInstalled: listener(), connectNative: () => channel },
     permissions: { contains: async () => view.allowed, onRemoved: removed },
-    alarms: { onAlarm: listener(), clear: async () => {}, create: async () => {} }
+    alarms: { onAlarm: listener(), clear: async () => {}, create: async name => view.alarms.push(name) }
   };
   const fetch = async (address, opts) => {
     calls.push({ address, opts });
     if (view.hold) await new Promise(resolve => opts.signal.addEventListener("abort", resolve));
     return new Response(page(), { headers: { "content-type": "text/html" } });
   };
-  vm.runInNewContext(script, { chrome, fetch, URL, TextDecoder, TextEncoder, AbortController, setTimeout, clearTimeout, requests: 0 });
+  const schedule = (fn, ms) => ms <= 1000 ? view.shortTimers.push(fn) : setTimeout(fn, ms);
+  vm.runInNewContext(script, { chrome, fetch, URL, TextDecoder, TextEncoder, AbortController,
+    setTimeout: schedule, clearTimeout, requests: 0 });
   return view;
 }
 test("no automatic permission or network access, even with pre-existing host permission", async () => {
@@ -111,6 +114,41 @@ test("revoking Edge access aborts a pending page read and invalidates its result
   assert.ok(view.channel.closed && !view.enabled);
   assert.ok(view.calls[0].opts.signal.aborted);
   assert.equal(view.messages.length, 1);
+});
+
+test("a cancelled native job reconnects once without replaying the website request or overriding revocation", async () => {
+  for (const revoke of [false, true]) {
+    const view = bridge();
+    view.enabled = view.allowed = view.hold = true;
+    view.changed.emit({ youtubeEdgeEnabled: {} }, "local");
+    await setImmediate();
+    view.channel.onMessage.emit({ ready: true });
+    view.channel.onMessage.emit(task);
+    await setImmediate();
+    view.channel.onDisconnect.emit();
+    assert.equal(view.calls[0].opts.signal.aborted, true);
+    assert.equal(view.shortTimers.length, 1);
+    if (revoke) view.removed.emit({ origins: [root + "/*"] });
+    view.shortTimers.shift()();
+    await setImmediate();
+    assert.equal(view.messages.filter(m => m.action === "youtube-edge").length, revoke ? 1 : 2);
+    assert.equal(view.calls.length, 1);
+    if (!revoke) view.channel.onDisconnect.emit();
+    assert.equal(view.shortTimers.length, 0);
+    assert.equal(view.alarms.length, 0);
+  }
+});
+
+test("idle native disconnects still allow an in-place app upgrade", async () => {
+  const view = bridge();
+  view.enabled = view.allowed = true;
+  view.changed.emit({ youtubeEdgeEnabled: {} }, "local");
+  await setImmediate();
+  view.channel.onMessage.emit({ ready: true });
+  view.channel.onDisconnect.emit();
+  assert.equal(view.shortTimers.length, 0);
+  assert.equal(view.alarms.length, 1);
+  assert.equal(view.calls.length, 0);
 });
 
 test("SABR requires a matching logged-in player and a playback-aware desktop", () => {

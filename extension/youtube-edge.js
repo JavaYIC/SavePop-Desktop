@@ -278,13 +278,18 @@ const SavePopYouTube = (() => {
       void chrome.runtime.lastError;
       if (port !== channel) return;
       port = null;
+      const interrupted = Boolean(active);
       active?.abort();
       active = null;
       void report("offline");
-      // Reconnect once after an app upgrade. No automatic website retries.
+      // Cancelling a download closes its native relay. Recheck permission and
+      // reconnect locally once, without replaying any request to YouTube.
+      // An idle disconnect may be an update: keep the binaries unlocked.
       if (!reconnectScheduled) {
         reconnectScheduled = true;
-        void chrome.alarms.create(alarm, { delayInMinutes: 1 });
+        if (interrupted) {
+          setTimeout(() => { if (!port) void sync().catch(() => report("offline")); }, 500);
+        } else void chrome.alarms.create(alarm, { delayInMinutes: 1 });
       }
     });
     channel.postMessage({ action: "youtube-edge" });
