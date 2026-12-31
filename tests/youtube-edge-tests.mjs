@@ -203,6 +203,7 @@ async function openPlayback() {
   view.channel.onMessage.emit({ ...task, acceptsPlayback: true });
   await setImmediate();
   assert.equal(view.messages[1].state, "player");
+  assert.equal(view.state.youtubeEdgeState, "waiting");
   assert.equal(player.popup.focused, false);
   assert.equal(player.tab.muted, true);
   assert.equal(player.tab.url, root + "/watch?v=" + task.id + "&t=1s#savepop-" + player.marker);
@@ -220,6 +221,7 @@ test("only the exact top-level tab can stream, and one job has one ordered termi
   assert.equal(player.connect().plan, undefined);
   client.onMessage.emit({ kind: "video", data: "AA==" });
   client.onMessage.emit({ kind: "audio", data: "AQ==" });
+  assert.equal(view.state.youtubeEdgeState, "player");
   client.onMessage.emit({ kind: "progress", seconds: 20 });
   player.heartbeat();
   client.onMessage.emit({ kind: "done", seconds: 23 });
@@ -248,15 +250,15 @@ test("revocation stops forwarding and never closes a playback tab subsequently u
 });
 
 test("an invalid frame or unexpected playback disconnect cannot report a completed video", async () => {
-  for (const reason of ["closed", "protected", "invalid"]) {
+  for (const reason of ["closed", "protected", "invalid", "stalled", "quality", "blocked", "verify"]) {
     const { view, player } = await openPlayback();
     const client = player.connect();
     if (reason === "closed") client.onDisconnect.emit();
-    else if (reason === "protected") client.onMessage.emit({ kind: "protected" });
-    else client.onMessage.emit({ kind: "video", data: "a".repeat(245761) });
+    else if (reason === "invalid") client.onMessage.emit({ kind: "video", data: "a".repeat(245761) });
+    else client.onMessage.emit({ kind: reason });
     client.onMessage.emit({ kind: "done", seconds: 23 });
     await setImmediate();
-    assert.equal(view.state.youtubeEdgeState, "incomplete");
+    assert.equal(view.state.youtubeEdgeState, ["closed", "invalid"].includes(reason) ? "incomplete" : reason);
     assert.equal(view.messages.length, 3);
     assert.equal(view.messages.at(-1).kind, reason);
     assert.equal(view.messages.at(-1).end, true);
@@ -277,7 +279,7 @@ test("playback checks the first buffered frame after metadata and rejects a resu
     const marker = "12345678-1234-1234-1234-123456789012";
     const location = new URL(root + "/watch?v=" + task.id + "&t=1s#savepop-" + marker);
     const frames = [], events = {};
-    const video = { currentTime: 0, duration: NaN, buffered: { length: 0 } };
+    const video = { currentTime: 0, duration: NaN, videoHeight: 1080, buffered: { length: 0 } };
     const player = { classList: { contains: () => false }, querySelector: () => video,
       getVideoData: () => ({ video_id: task.id }) };
     const window = { addEventListener(k, fn) { events[k] = fn; }, removeEventListener() {} };
@@ -286,7 +288,7 @@ test("playback checks the first buffered frame after metadata and rejects a resu
       document: { ...window, getElementById: () => player },
       setInterval(fn) { events.tick = fn; return 1; }, clearInterval() {}
     });
-    const plan = { id: task.id, seconds: 2763 };
+    const plan = { id: task.id, seconds: 2763, height: 1080 };
     events.message({ source: window, origin: root, data: { plan, savePopPlayer: marker },
       ports: [{ postMessage(m) { frames.push(m); }, close() {} }] });
     events.tick();
@@ -303,6 +305,48 @@ test("playback checks the first buffered frame after metadata and rejects a resu
       assert.equal(frames.at(-1).kind, "invalid");
       assert.equal(video.currentTime, 251);
     }
+  }
+});
+
+test("a short fully buffered preview waits for the requested frames and never finishes at lower quality", async () => {
+  const script = await load("youtube-player.js");
+  for (const switches of [true, false]) {
+    let now = 10000;
+    const events = {}, frames = [], changes = [], marker = "12345678-1234-1234-1234-123456789012";
+    const location = new URL(root + "/watch?v=" + task.id + "&t=1s#savepop-" + marker);
+    const v = { currentTime: 1, duration: 24, videoHeight: 1080, buffered: { length: 1, start: () => 0, end: () => 24 } };
+    const player = { querySelector: () => v, classList: { contains: () => false },
+      getVideoData: () => ({ video_id: task.id }), getAvailableQualityLevels: () => ["hd2160", "hd1080"],
+      setPlaybackQualityRange: (lo, hi) => changes.push([lo,hi]), setPlaybackQuality: q => changes.push(q) };
+    const window = { addEventListener(k, fn) { events[k] = fn; }, removeEventListener() {} };
+    const doc = { ...window, title: "Video", getElementById: () => player };
+    class SourceBuffer { appendBuffer() {} }
+    class MediaSource { addSourceBuffer() { return new SourceBuffer(); } }
+    vm.runInNewContext(script, {
+      MediaSource, SourceBuffer, URL, location, window, self: window, top: window, document: doc,
+      Date: { now: () => now }, setInterval(fn) { events.tick = fn; return 1; }, clearInterval() {}
+    });
+    const plan = { id: task.id, seconds: 24, height: 2160, quality: "hd2160" };
+    events.message({ source: window, origin: root, data: { plan, savePopPlayer: marker },
+      ports: [{ postMessage(m) { frames.push(m); }, close() {} }] });
+    events.loadedmetadata({ target: v });
+    assert.deepEqual(changes, [["hd2160", "hd2160"]]);
+    for (const kind of ["video", "audio"]) new MediaSource().addSourceBuffer(kind + "/mp4").appendBuffer(new Uint8Array(4));
+    events.tick();
+    now += 2000;
+    events.tick();
+    assert.equal(changes.at(-1), "hd2160");
+    assert.equal(v.playbackRate, undefined);
+    assert.ok(!frames.some(m => m.kind === "done"));
+    if (switches) {
+      v.videoHeight = 2160;
+      events.tick();
+      assert.equal(doc.title, "Video");
+      assert.equal(v.currentTime, 0);
+      now += 1200;
+    } else now += 16000;
+    events.tick();
+    assert.equal(frames.at(-1).kind, switches ? "done" : "quality");
   }
 });
 

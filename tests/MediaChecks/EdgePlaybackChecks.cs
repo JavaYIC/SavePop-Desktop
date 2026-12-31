@@ -29,6 +29,7 @@ internal static class EdgePlaybackChecks
         });
         var bytes = File.ReadAllBytes(Path.Combine(sandbox, "edge.mp4"));
         var sound = File.ReadAllBytes(Path.Combine(sandbox, "edge.webm"));
+        List<DownloadProgress> updates = [];
         async Task<EdgeYouTube.Media> Read(string mode)
         {
             var dir = Directory.CreateDirectory(Path.Combine(sandbox, "edge-" + mode)).FullName;
@@ -41,20 +42,26 @@ internal static class EdgePlaybackChecks
             }
             if (mode == "protected") await Send("protected", true);
             if (mode == "closed") await Send("closed", true);
+            if (mode is "stalled" or "quality" or "blocked") await Send(mode, true);
             if (mode == "missing") seq++;
             if (mode == "no-init") await Send("audio", false, "AAAA");
+            await Send("progress", false);
             foreach (var piece in bytes.Chunk(100000)) await Send("video", false, Convert.ToBase64String(piece));
+            await Send("progress", false);
             if (mode != "silent") await Send("audio", false, Convert.ToBase64String(sound));
             await Send("progress", false);
             await Send("done", true);
             input.Position = 0;
-            var playback = new EdgePlayback(dir, ffmpeg, ffprobe, _ => { }, _ => { });
+            var playback = new EdgePlayback(dir, ffmpeg, ffprobe, _ => { }, updates.Add);
             return await playback.ReceiveAsync(input, mode == "cap" ? task with { Height = 240 } : task, frame, token);
         }
         var result = await Read("ok");
         check(result.Height == 360 && result.Duration == 2 && File.Exists(result.PlayerFile),
             "reassembled clear video and audio pass full timeline and quality checks");
-        foreach (var mode in new[] { "missing", "no-init", "protected", "silent", "closed", "cap" })
+        check(updates.Count == 5 && updates.Take(3).All(step => step.Status == DownloadStatus.Preparing && step.Percent is null)
+            && updates[3] is { Status: DownloadStatus.Downloading, Percent: 99 } && updates[4].Status == DownloadStatus.Merging,
+            "Edge heartbeats and a single track never report an active download percentage");
+        foreach (var mode in new[] { "missing", "no-init", "protected", "silent", "closed", "cap", "stalled", "quality", "blocked" })
         {
             bool failed = false;
             try { await Read(mode); }

@@ -163,7 +163,7 @@ const SavePopYouTube = (() => {
         reply = { key: task.key, id: task.id, state: "unavailable" };
       source.postMessage(reply);
       clearTimeout(timer);
-      await report(reply.state);
+      await report(reply.state === "player" ? "waiting" : reply.state);
       if (reply.state === "player" && source === port && !controller.signal.aborted)
         await playback(source, reply, controller.signal);
     } finally {
@@ -180,7 +180,7 @@ const SavePopYouTube = (() => {
     // Explicitly request the first segment. Without a positive timestamp the
     // signed-in player may restore a point halfway through the video.
     const page = origin + "/watch?v=" + plan.id + "&t=1s#savepop-" + marker;
-    let tabId, channel, sequence = 0, stopped = false, end;
+    let tabId, channel, sequence = 0, stopped = false, receiving = false, end;
     let last = Date.now(), seconds = 0;
     const completion = new Promise(resolve => { end = resolve; });
     function send(fields) {
@@ -199,6 +199,10 @@ const SavePopYouTube = (() => {
       const kind = message?.kind;
       if (kind === "video" || kind === "audio") {
         if (typeof message.data !== "string" || message.data.length > 245760) return finish("invalid");
+        if (!receiving) {
+          receiving = true;
+          void report("player");
+        }
         send({ kind, data: message.data });
         return;
       }
@@ -207,7 +211,7 @@ const SavePopYouTube = (() => {
           return finish("invalid");
         seconds = message.seconds;
         if (kind === "done") finish(kind);
-      } else finish(["protected", "verify", "quality", "unsupported", "stalled"].includes(kind) ? kind : "invalid");
+      } else finish(["protected", "verify", "quality", "unsupported", "stalled", "blocked"].includes(kind) ? kind : "invalid");
     }
     function accept(client) {
       const sender = client.sender;
@@ -235,7 +239,10 @@ const SavePopYouTube = (() => {
       await chrome.tabs.update(tabId, { muted: true });
       await chrome.tabs.update(tabId, { url: page });
       const result = await completion;
-      if (source === port && !signal.aborted) await report(result === "done" ? "played" : "incomplete");
+      if (source === port && !signal.aborted) {
+        const state = result === "done" ? "played" : ["closed", "invalid"].includes(result) ? "incomplete" : result;
+        await report(state);
+      }
     } catch { finish("closed"); }
     finally {
       clearInterval(heartbeat);

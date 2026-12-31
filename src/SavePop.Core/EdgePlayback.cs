@@ -61,6 +61,7 @@ internal sealed class EdgePlayback(string work, string ffmpeg, string? ffprobe,
         "protected" => Protected(),
         "closed" => new("专用播放窗口已关闭，未保存不完整的视频。"),
         "quality" => new("播放器无法保持所选画质，未保存低清预览。"),
+        "blocked" => new("Edge 阻止了自动播放，请确认原视频可以在 Edge 播放后重试。"),
         "verify" => new("请在 Edge 中打开原视频完成验证后重试。", requiresYouTubeSignIn: true),
         "stalled" => new("Edge 播放停滞，请检查原视频是否可播放。"),
         "unsupported" => new("当前播放器没有提供可完整保存的公开音视频轨。"),
@@ -110,6 +111,13 @@ internal sealed class EdgePlayback(string work, string ffmpeg, string? ffprobe,
             else if (part.Kind == "progress")
             {
                 if (lastData.Elapsed.TotalMinutes > 3) throw PlayerError("stalled");
+                if (video.Bytes == 0 || audio.Bytes == 0 || part.Seconds <= 0)
+                {
+                    progress(new(DownloadStatus.Preparing, Detail: received == 0
+                        ? $"正在等待 Edge 播放器 · {plan.Height}p"
+                        : $"正在确认画质与音轨 · {plan.Height}p"));
+                    continue;
+                }
                 var pct = Math.Clamp(part.Seconds * 100 / plan.Seconds, 0, 99);
                 progress(new(DownloadStatus.Downloading, pct, Detail: $"Edge 播放分段 · {plan.Height}p"));
             }

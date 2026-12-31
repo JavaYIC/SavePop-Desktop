@@ -340,9 +340,15 @@ async function setupYouTubePermission() {
   const diagnostics = document.getElementById("youtubeCheck");
   const messages = {
     connected: "已连接。下载时检查当前登录状态。",
+    waiting: "已登录，正在等待专用窗口开始播放。请保持窗口打开。",
     player: "已登录。正在通过专用静音播放窗口接收分段，请勿关闭该窗口。",
     played: "上次已通过 Edge 播放器接收分段，文件校验结果请查看桌面端。",
     incomplete: "上次播放中断，未保存不完整的文件。",
+    quality: "播放器未能保持目标画质，未保存低清版本。",
+    blocked: "Edge 阻止了自动播放。请在原视频页确认能播放后再重试。",
+    stalled: "播放停滞。请检查网络和原视频是否能在 Edge 里正常播放。",
+    protected: "此视频受保护，无法保存。",
+    unsupported: "播放器未提供可完整保存的音视频轨。",
     signedIn: "上次请求已使用 Edge 登录状态。",
     signedOut: "请在这个 Edge 窗口登录 YouTube 后重试。",
     verify: "YouTube 要求验证，请先打开原视频。",

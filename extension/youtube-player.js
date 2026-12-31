@@ -25,6 +25,7 @@
     const add = source.addSourceBuffer, append = buffer.appendBuffer;
     let stopped = false, timer, chosen = false, started = false, checkedStart = false, previous = 0;
     let video = false, audio = false, last = Date.now(), lastReport = 0, finishedAt = 0;
+    let switchingSince = 0, requestedSwitch = false, waitingTitle = "";
     function stop(kind, seconds) {
       if (stopped) return;
       stopped = true;
@@ -32,6 +33,8 @@
       if (source.addSourceBuffer === register) source.addSourceBuffer = add;
       if (buffer.appendBuffer === accept) buffer.appendBuffer = append;
       document.removeEventListener("encrypted", protectedContent, true);
+      document.removeEventListener("loadedmetadata", selectAtStart, true);
+      if (waitingTitle && document.title.startsWith("SavePop · 正在切换画质 ")) document.title = waitingTitle;
       if (kind) port.postMessage({ kind, seconds });
       port.close();
     }
@@ -64,10 +67,33 @@
       return result;
     }
 
+    // Short clips may be entirely buffered at the automatic preview quality
+    // before the first timer tick. Request the target as soon as the player
+    // exposes it, then check the actual decoded dimensions before continuing.
+    function choose(p, switchNow) {
+      if (!p?.getAvailableQualityLevels?.()?.includes(plan.quality)) return;
+      if (!chosen || (switchNow && !requestedSwitch)) {
+        p.setPlaybackQualityRange?.(plan.quality, plan.quality);
+        chosen = true;
+      }
+      if (switchNow && !requestedSwitch) {
+        requestedSwitch = true;
+        p.setPlaybackQuality?.(plan.quality);
+      }
+    }
+    function selectAtStart(event) {
+      const p = player();
+      if (checkedStart || ad() || event.target !== media()) return;
+      try {
+        if (p?.getVideoData?.()?.video_id === id) choose(p, false);
+      } catch { /* A partially initialized player may not yet accept a quality hint. */ }
+    }
+
     function tick() {
       const now = Date.now();
       if (new URL(location.href).searchParams.get("v") !== id) return stop("closed");
-      if (now - last > 95000) return stop("stalled");
+      const idleLimit = !audio && !video && !ad() ? 65000 : 95000;
+      if (now - last > idleLimit) return stop("stalled");
       if (now - lastReport > 1500) {
         port.postMessage({ kind: "progress", seconds: previous });
         lastReport = now;
@@ -80,21 +106,34 @@
       if (status === "UNPLAYABLE" || status === "ERROR") return stop("unsupported");
       const current = p.getVideoData?.()?.video_id;
       if (current && current !== id) return stop("closed");
-      if (!chosen && p.getAvailableQualityLevels?.()?.includes(plan.quality)) {
-        p.setPlaybackQualityRange?.(plan.quality, plan.quality);
-        chosen = true;
-      }
+      if (!chosen && current === id) choose(p, false);
       if (!started && current === id) {
         started = true;
         v.muted = true;
-        if (v.paused) v.play().catch(() => {});
+        if (v.paused) v.play().catch(error => {
+          if (error?.name === "NotAllowedError" && v.paused && !ad()) stop("blocked");
+        });
       }
       if (v.error) return stop("unsupported");
       if (!Number.isFinite(v.duration) || Math.abs(v.duration - plan.seconds) > 1.5 || !v.buffered.length) return;
+      if (!checkedStart && v.videoHeight !== plan.height) {
+        if (!switchingSince) switchingSince = now;
+        if (now - switchingSince > 16000) return stop("quality");
+        if (v.videoHeight > 0 && current === id) {
+          choose(p, true);
+          const label = "SavePop · 正在切换画质 " + v.videoHeight + "p → " + plan.height + "p";
+          if (document.title !== label) {
+            if (!waitingTitle) waitingTitle = document.title;
+            document.title = label;
+          }
+        }
+        return;
+      }
       if (!checkedStart) {
         // CurrentTime is often zero before the first ranges arrive. A seek
         // after appending a resumed range would leave the file out of order.
         if (v.buffered.start(0) > 0.5) return stop("invalid");
+        if (waitingTitle) document.title = waitingTitle;
         checkedStart = true;
         if (v.currentTime > 0.1) v.currentTime = 0;
         // Only this muted media element, never the account's player settings.
@@ -113,6 +152,7 @@
 
     port.onmessage = () => stop(null);
     document.addEventListener("encrypted", protectedContent, true);
+    document.addEventListener("loadedmetadata", selectAtStart, true);
     source.addSourceBuffer = register;
     buffer.appendBuffer = accept;
     timer = setInterval(() => {
