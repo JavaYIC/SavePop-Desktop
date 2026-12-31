@@ -180,7 +180,7 @@ const SavePopYouTube = (() => {
     // Explicitly request the first segment. Without a positive timestamp the
     // signed-in player may restore a point halfway through the video.
     const page = origin + "/watch?v=" + plan.id + "&t=1s#savepop-" + marker;
-    let tabId, channel, sequence = 0, stopped = false, receiving = false, end;
+    let tabId, channel, wakeTimer, sequence = 0, stopped = false, receiving = false, end;
     let last = Date.now(), seconds = 0;
     const completion = new Promise(resolve => { end = resolve; });
     function send(fields) {
@@ -224,6 +224,18 @@ const SavePopYouTube = (() => {
       client.postMessage({ id: plan.id, seconds: plan.seconds, height: plan.height, quality: plan.quality });
     }
     function stop() { finish("closed"); }
+    // Some Edge windows defer initial playback until first shown. Give normal
+    // background playback a head start and only ever raise our own popup once.
+    async function showIfWaiting(windowId) {
+      const waiting = () => !stopped && !receiving && source === port && !signal.aborted;
+      if (!waiting() || !Number.isInteger(windowId) || !await enabled()) return;
+      const popup = await chrome.windows.get(windowId, { populate: true });
+      const tab = popup.tabs?.[0];
+      if (!waiting() || popup.type !== "popup" || popup.focused || popup.state !== "normal" ||
+          popup.tabs?.length !== 1 || tab?.id !== tabId || !tab.active || !tab.mutedInfo?.muted ||
+          tab.url !== page || tab.pendingUrl) return;
+      await chrome.windows.update(windowId, { focused: true });
+    }
     signal.addEventListener("abort", stop, { once: true });
     chrome.runtime.onConnect.addListener(accept);
     const heartbeat = setInterval(() => {
@@ -238,6 +250,10 @@ const SavePopYouTube = (() => {
       if (!Number.isInteger(tabId) || stopped || !await enabled()) throw new Error();
       await chrome.tabs.update(tabId, { muted: true });
       await chrome.tabs.update(tabId, { url: page });
+      wakeTimer = setTimeout(() => {
+        // A window closed or moved by the user no longer belongs to this step.
+        void showIfWaiting(win.id).catch(() => {});
+      }, 4000);
       const result = await completion;
       if (source === port && !signal.aborted) {
         const state = result === "done" ? "played" : ["closed", "invalid"].includes(result) ? "incomplete" : result;
@@ -245,6 +261,7 @@ const SavePopYouTube = (() => {
       }
     } catch { finish("closed"); }
     finally {
+      clearTimeout(wakeTimer);
       clearInterval(heartbeat);
       signal.removeEventListener("abort", stop);
       chrome.runtime.onConnect.removeListener(accept);

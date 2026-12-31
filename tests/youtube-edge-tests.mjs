@@ -81,10 +81,23 @@ function bridge(player = null) {
     return new Response(page(player?.body), { headers: { "content-type": "text/html" } });
   };
   if (player) {
-    chrome.windows = { create: async options => {
-      player.popup = options;
-      return { tabs: [{ id: 25 }] };
-    } };
+    player.raised = 0;
+    Object.assign(player.tab, { active: true, mutedInfo: { muted: true } });
+    chrome.windows = {
+      create: async options => {
+        player.popup = options;
+        return { id: 36, tabs: [{ id: 25 }] };
+      },
+      get: async (id, options) => {
+        assert.equal(id, 36);
+        assert.equal(options.populate, true);
+        return { type: "popup", focused: false, state: "normal", tabs: [player.tab], ...player.window };
+      },
+      update: async (id, options) => {
+        assert.equal(id, 36);
+        if (options.focused) player.raised++;
+      }
+    };
     chrome.tabs = {
       update: async (id, data) => { assert.equal(id, 25); Object.assign(player.tab, data); },
       get: async () => player.tab,
@@ -100,7 +113,10 @@ function bridge(player = null) {
       return client;
     };
   }
-  const schedule = (fn, ms) => ms <= 1000 ? view.shortTimers.push(fn) : setTimeout(fn, ms);
+  const schedule = (fn, ms) => {
+    if (player && ms === 4000) { player.wake = fn; return 0; }
+    return ms <= 1000 ? view.shortTimers.push(fn) : setTimeout(fn, ms);
+  };
   vm.runInNewContext(script, { chrome, fetch, URL, TextDecoder, TextEncoder, AbortController,
     crypto: { randomUUID: () => player.marker },
     setInterval: fn => { player.heartbeat = fn; return 1; }, clearInterval: () => { delete player.heartbeat; },
@@ -209,6 +225,26 @@ async function openPlayback() {
   assert.equal(player.tab.url, root + "/watch?v=" + task.id + "&t=1s#savepop-" + player.marker);
   return { view, player };
 }
+
+test("only a still-waiting, muted and untouched SavePop popup can be brought forward", async () => {
+  for (const reason of ["waiting", "arrived", "closed", "moved", "unmuted", "minimized", "focused", "revoked", "extra"]) {
+    const { view, player } = await openPlayback();
+    const client = player.connect();
+    if (reason === "arrived") client.onMessage.emit({ kind: "video", data: "AA==" });
+    if (reason === "closed") client.onDisconnect.emit();
+    if (reason === "moved") player.tab.url = root + "/watch?v=other";
+    if (reason === "unmuted") player.tab.mutedInfo.muted = false;
+    if (reason === "minimized") player.window = { state: "minimized" };
+    if (reason === "focused") player.window = { focused: true };
+    if (reason === "revoked") view.removed.emit({ origins: [root + "/*"] });
+    if (reason === "extra") player.window = { tabs: [player.tab, { id: 18 }] };
+    player.wake();
+    await setImmediate();
+    assert.equal(player.raised, reason === "waiting" ? 1 : 0, reason);
+    assert.equal(view.calls.length, 1);
+    client.onDisconnect.emit();
+  }
+});
 
 test("only the exact top-level tab can stream, and one job has one ordered terminal frame", async () => {
   const { view, player } = await openPlayback();
